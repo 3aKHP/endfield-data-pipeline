@@ -66,6 +66,8 @@ export async function runMerge(
   const allOutPaths = [
     ...datasets.tables.map((t) => t.outPath),
     ...datasets.i18n.map((i) => i.outPath),
+    ...(datasets.worldview ?? []).map((w) => w.outPath),
+    ...(datasets.storySources ?? []).map((s) => s.outPath),
   ];
 
   let entriesAdded = 0;

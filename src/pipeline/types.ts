@@ -18,6 +18,8 @@ export interface DatasetsConfig {
   };
   tables: TableDatasetItem[];
   i18n: I18nDatasetItem[];
+  worldview: TableDatasetItem[];
+  storySources: TableDatasetItem[];
 }
 
 export interface KeyProbe {
@@ -29,6 +31,7 @@ export interface KeyProbe {
 export interface ProbesConfig {
   schemaVersion: number;
   minRecordCounts: Record<string, number>;
+  minStoryScenes?: number;
   keyProbes: KeyProbe[];
 }
 
@@ -58,6 +61,13 @@ export interface MergeStats {
   entriesRetainedFromBaseline: number;
 }
 
+export interface StoryBuildStats {
+  totalScenes: number;
+  totalLines: number;
+  totalActors: number;
+  byDomain: Record<string, number>;
+}
+
 export interface ManifestAsset {
   name: string;
   size: number;
@@ -84,6 +94,7 @@ export interface PipelineManifest {
   publicationRevision: number;
   tag: string;
   merge: MergeStats;
+  story?: StoryBuildStats;
   recordCounts: Record<string, number>;
   assets: ManifestAsset[];
 }

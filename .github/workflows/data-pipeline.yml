@@ -13,6 +13,14 @@ on:
         description: "Run full pipeline without publishing a GitHub Release"
         type: boolean
         default: false
+      revision:
+        description: "Publication revision (1 for normal data-* release, >=2 for datarev-*-rN)"
+        type: string
+        default: "1"
+      mark_latest:
+        description: "Mark published release as Latest"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -43,5 +51,11 @@ jobs:
           fi
           if [ "${{ inputs.dry_run }}" != "true" ]; then
             ARGS+=("--execute")
+          fi
+          if [ -n "${{ inputs.revision }}" ] && [ "${{ inputs.revision }}" != "1" ]; then
+            ARGS+=("--revision" "${{ inputs.revision }}")
+          fi
+          if [ "${{ inputs.mark_latest }}" = "true" ]; then
+            ARGS+=("--latest")
           fi
           bun run src/cli.ts "${ARGS[@]}" run

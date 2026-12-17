@@ -15,7 +15,7 @@ import type {
 import { runValidate } from "../src/pipeline/validate.js";
 
 const MINI_DATASETS: DatasetsConfig = {
-  schemaVersion: 1,
+  schemaVersion: 2,
   vfsGroup: { table: "42A8FCA6" },
   tables: [
     {
@@ -32,6 +32,8 @@ const MINI_DATASETS: DatasetsConfig = {
       required: true,
     },
   ],
+  worldview: [],
+  storySources: [],
 };
 
 const MINI_PROBES: ProbesConfig = {
@@ -151,7 +153,7 @@ describe("merge + validate + package pipeline", () => {
         mergeStats,
         validation.recordCounts,
       );
-      const zip = new AdmZip(pkg.zipPath);
+      const zip = new AdmZip(pkg.assetPaths[0]!);
       const entryNames = zip.getEntries().map((e) => e.entryName).sort();
       expect(entryNames).toEqual([
         "i18n/CN.json",

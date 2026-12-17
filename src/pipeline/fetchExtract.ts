@@ -55,6 +55,16 @@ export async function runFetchAndExtract(
       outPath: i.outPath,
       required: i.required,
     })),
+    ...(datasets.worldview ?? []).map((w) => ({
+      vfsPath: w.vfsPath,
+      outPath: w.outPath,
+      required: w.required,
+    })),
+    ...(datasets.storySources ?? []).map((s) => ({
+      vfsPath: s.vfsPath,
+      outPath: s.outPath,
+      required: s.required,
+    })),
   ];
 
   let bytesDownloaded = blcRaw.length;

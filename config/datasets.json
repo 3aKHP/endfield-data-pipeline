@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "vfsGroup": {
     "table": "42A8FCA6"
   },
@@ -21,5 +21,32 @@
     { "lang": "JP", "vfsPath": "Data/TableCfg/I18nTextTable_JP.bytes", "outPath": "i18n/JP.json", "required": true },
     { "lang": "TC", "vfsPath": "Data/TableCfg/I18nTextTable_TC.bytes", "outPath": "i18n/TC.json", "required": true },
     { "lang": "KR", "vfsPath": "Data/TableCfg/I18nTextTable_KR.bytes", "outPath": "i18n/KR.json", "required": true }
+  ],
+  "worldview": [
+    { "vfsPath": "Data/TableCfg/PrtsCategory.bytes", "outPath": "worldview/prts/PrtsCategory.json", "required": true },
+    { "vfsPath": "Data/TableCfg/PrtsPage.bytes", "outPath": "worldview/prts/PrtsPage.json", "required": true },
+    { "vfsPath": "Data/TableCfg/PrtsFirstLv.bytes", "outPath": "worldview/prts/PrtsFirstLv.json", "required": true },
+    { "vfsPath": "Data/TableCfg/PrtsAllItem.bytes", "outPath": "worldview/prts/PrtsAllItem.json", "required": true },
+    { "vfsPath": "Data/TableCfg/PrtsDocument.bytes", "outPath": "worldview/prts/PrtsDocument.json", "required": true },
+    { "vfsPath": "Data/TableCfg/PrtsRecord.bytes", "outPath": "worldview/prts/PrtsRecord.json", "required": true },
+    { "vfsPath": "Data/TableCfg/PrtsMultimedia.bytes", "outPath": "worldview/prts/PrtsMultimedia.json", "required": true },
+    { "vfsPath": "Data/TableCfg/PrtsNote.bytes", "outPath": "worldview/prts/PrtsNote.json", "required": true },
+    { "vfsPath": "Data/TableCfg/PrtsReading.bytes", "outPath": "worldview/prts/PrtsReading.json", "required": true },
+    { "vfsPath": "Data/TableCfg/PrtsInvestigate.bytes", "outPath": "worldview/prts/PrtsInvestigate.json", "required": true },
+    { "vfsPath": "Data/TableCfg/PrtsInvestigateCategory.bytes", "outPath": "worldview/prts/PrtsInvestigateCategory.json", "required": true },
+    { "vfsPath": "Data/TableCfg/WikiCategoryTable.bytes", "outPath": "worldview/wiki/WikiCategoryTable.json", "required": true },
+    { "vfsPath": "Data/TableCfg/WikiGroupTable.bytes", "outPath": "worldview/wiki/WikiGroupTable.json", "required": true },
+    { "vfsPath": "Data/TableCfg/WikiEntryTable.bytes", "outPath": "worldview/wiki/WikiEntryTable.json", "required": true },
+    { "vfsPath": "Data/TableCfg/WikiEntryDataTable.bytes", "outPath": "worldview/wiki/WikiEntryDataTable.json", "required": true },
+    { "vfsPath": "Data/TableCfg/RichContentTable.bytes", "outPath": "worldview/RichContentTable.json", "required": true }
+  ],
+  "storySources": [
+    { "vfsPath": "Data/TableCfg/DialogTextTable.bytes", "outPath": "story_raw/DialogTextTable.json", "required": true },
+    { "vfsPath": "Data/TableCfg/DialogOptionTable.bytes", "outPath": "story_raw/DialogOptionTable.json", "required": true },
+    { "vfsPath": "Data/TableCfg/RadioTable.bytes", "outPath": "story_raw/RadioTable.json", "required": true },
+    { "vfsPath": "Data/TableCfg/SNSDialogTable.bytes", "outPath": "story_raw/SNSDialogTable.json", "required": true },
+    { "vfsPath": "Data/TableCfg/SNSDialogOptionTable.bytes", "outPath": "story_raw/SNSDialogOptionTable.json", "required": true },
+    { "vfsPath": "Data/TableCfg/SNSChatTable.bytes", "outPath": "story_raw/SNSChatTable.json", "required": false },
+    { "vfsPath": "Data/TableCfg/EnvTalkTable.bytes", "outPath": "story_raw/EnvTalkTable.json", "required": true }
   ]
 }

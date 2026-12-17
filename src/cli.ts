@@ -8,6 +8,7 @@ import {
   loadVfsKeyFromEnv,
   resolveWorkdir,
 } from "./config.js";
+import { runBuildStory } from "./pipeline/buildStory.js";
 import { runCheck } from "./pipeline/check.js";
 import { runFetchAndExtract } from "./pipeline/fetchExtract.js";
 import { restoreBaselineFromRelease, runMerge } from "./pipeline/merge.js";
@@ -38,12 +39,16 @@ function parseCliArgs(argv: string[]): {
   force: boolean;
   execute: boolean;
   noBaseline: boolean;
+  revision: number;
+  markLatest: boolean;
 } {
   let workdir = "work";
   let repo = process.env.EFDP_REPO ?? DEFAULT_REPO;
   let force = false;
   let execute = false;
   let noBaseline = false;
+  let revision = 1;
+  let markLatest = false;
   const positional: string[] = [];
 
   for (let i = 0; i < argv.length; i++) {
@@ -52,12 +57,19 @@ function parseCliArgs(argv: string[]): {
       workdir = argv[++i]!;
     } else if (arg === "--repo" && argv[i + 1]) {
       repo = argv[++i]!;
+    } else if (arg === "--revision" && argv[i + 1]) {
+      revision = Number.parseInt(argv[++i]!, 10);
+      if (!Number.isInteger(revision) || revision < 1) {
+        throw new Error("--revision must be a positive integer");
+      }
     } else if (arg === "--force") {
       force = true;
     } else if (arg === "--execute") {
       execute = true;
     } else if (arg === "--no-baseline") {
       noBaseline = true;
+    } else if (arg === "--latest") {
+      markLatest = true;
     } else if (!arg.startsWith("-")) {
       positional.push(arg);
     }
@@ -70,6 +82,8 @@ function parseCliArgs(argv: string[]): {
     force,
     execute,
     noBaseline,
+    revision,
+    markLatest,
   };
 }
 
@@ -124,6 +138,12 @@ async function main(): Promise<void> {
       return;
     }
 
+    case "story": {
+      const stats = await runBuildStory(paths);
+      console.log("[story] Done:", JSON.stringify(stats));
+      return;
+    }
+
     case "validate": {
       const res = await runValidate(paths, datasets, probes);
       if (!res.ok) {
@@ -132,7 +152,13 @@ async function main(): Promise<void> {
         }
         process.exit(1);
       }
-      console.log("[validate] OK:", JSON.stringify(res.recordCounts));
+      console.log(
+        "[validate] OK:",
+        JSON.stringify({
+          recordCounts: res.recordCounts,
+          storySceneCount: res.storySceneCount,
+        }),
+      );
       return;
     }
 
@@ -158,13 +184,19 @@ async function main(): Promise<void> {
         datasets,
         mergeStats,
         validation.recordCounts,
+        { revision: opts.revision },
       );
-      console.log(`[package] Wrote ${pkg.zipPath} and ${pkg.manifestPath}`);
+      console.log(
+        `[package] Wrote ${pkg.assetPaths.join(", ")} and ${pkg.manifestPath}`,
+      );
       return;
     }
 
     case "publish": {
-      await runPublish(paths, opts.repo, { execute: opts.execute });
+      await runPublish(paths, opts.repo, {
+        execute: opts.execute,
+        markLatest: opts.markLatest || opts.revision === 1,
+      });
       return;
     }
 
@@ -201,6 +233,11 @@ async function main(): Promise<void> {
       }
       const mergeStats = await runMerge(paths, datasets, baselineTag);
 
+      const storyStats = await runBuildStory(paths);
+      console.log(
+        `[run] Built story bundle: ${storyStats.totalScenes} scenes, ${storyStats.totalLines} lines (${JSON.stringify(storyStats.byDomain)})`,
+      );
+
       const validation = await runValidate(paths, datasets, probes);
       if (!validation.ok) {
         for (const err of validation.errors) {
@@ -215,26 +252,31 @@ async function main(): Promise<void> {
         datasets,
         mergeStats,
         validation.recordCounts,
+        { revision: opts.revision, storyStats },
       );
       console.log(
-        `[run] Packaged ${pkg.zipPath} (${(pkg.manifest.assets[0]!.size / 1024 / 1024).toFixed(2)} MiB)`,
+        `[run] Packaged ${pkg.manifest.assets.map((a) => `${a.name} (${(a.size / 1024 / 1024).toFixed(2)} MiB)`).join(", ")}`,
       );
 
-      await runPublish(paths, opts.repo, { execute: opts.execute });
+      await runPublish(paths, opts.repo, {
+        execute: opts.execute,
+        markLatest: opts.markLatest || opts.revision === 1,
+      });
       return;
     }
 
     default: {
       console.log(
         [
-          "Usage: efdp [--workdir <dir>] [--repo <owner/repo>] [--force] [--execute] [--no-baseline] <command>",
+          "Usage: efdp [--workdir <dir>] [--repo <owner/repo>] [--revision <N>] [--latest] [--force] [--execute] [--no-baseline] <command>",
           "",
           "Commands:",
           "  check     Check upstream HG CN CDN version and fingerprint",
-          "  fetch     Selectively fetch & decode TableCfg/i18n via HTTP Range",
+          "  fetch     Selectively fetch & decode TableCfg/i18n/Worldview/Story tables via HTTP Range",
           "  merge     Cumulative merge over latest baseline Release",
+          "  story     Build Endfield-MCP compatible story/ catalog & conv files",
           "  validate  Run contract, count-floor, non-regression, and key probes",
-          "  package   Build endfield-tables.zip + manifest.json",
+          "  package   Build endfield-tables.zip + endfield-worldview.zip + endfield-story-CN.zip + manifest.json",
           "  publish   Publish Release (dry-run by default; pass --execute to publish)",
           "  run       Execute full pipeline end-to-end",
         ].join("\n"),

@@ -8,6 +8,7 @@ export interface ValidationResult {
   ok: boolean;
   errors: string[];
   recordCounts: Record<string, number>;
+  storySceneCount: number;
 }
 
 export async function runValidate(
@@ -22,6 +23,7 @@ export async function runValidate(
   const requiredFiles = [
     ...datasets.tables.filter((t) => t.required).map((t) => t.outPath),
     ...datasets.i18n.filter((i) => i.required).map((i) => i.outPath),
+    ...(datasets.worldview ?? []).filter((w) => w.required).map((w) => w.outPath),
   ];
 
   // 1. Contract presence + UTF-8 + JSON object parse + baseline non-regression
@@ -112,5 +114,46 @@ export async function runValidate(
     }
   }
 
-  return { ok: errors.length === 0, errors, recordCounts };
+  // 4. Story bundle validation (when storySources are configured)
+  let storySceneCount = 0;
+  if ((datasets.storySources ?? []).length > 0) {
+    const storyRequired = [
+      "index.json",
+      "missions.json",
+      "actors.json",
+      "search.json",
+    ];
+    for (const file of storyRequired) {
+      const abs = join(paths.storyDir, file);
+      if (!existsSync(abs)) {
+        errors.push(`Missing required story catalog file: ${file}`);
+      }
+    }
+    const indexPath = join(paths.storyDir, "index.json");
+    if (existsSync(indexPath)) {
+      try {
+        const idx = JSON.parse(await readFile(indexPath, "utf-8")) as {
+          entries?: unknown[];
+        };
+        storySceneCount = Array.isArray(idx.entries) ? idx.entries.length : 0;
+        const minScenes = probes.minStoryScenes ?? 0;
+        if (storySceneCount < minScenes) {
+          errors.push(
+            `Story scene count below floor: got ${storySceneCount}, expected >= ${minScenes}`,
+          );
+        }
+      } catch (err) {
+        errors.push(
+          `Invalid story index.json: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    recordCounts,
+    storySceneCount,
+  };
 }

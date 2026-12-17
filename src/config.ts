@@ -1,8 +1,8 @@
 import { join, resolve } from "node:path";
 
 export const PIPELINE_NAME = "efdp";
-export const PIPELINE_VERSION = "0.1.0";
-export const MANIFEST_SCHEMA_VERSION = 1;
+export const PIPELINE_VERSION = "0.2.0";
+export const MANIFEST_SCHEMA_VERSION = 2;
 export const FINGERPRINT_ALGORITHM = "efdp-vfs-index-fingerprint/v1";
 
 export const HG_CN_LAUNCHER_API = "https://launcher.hypergryph.com/api";
@@ -15,6 +15,8 @@ export const HG_RES_INDEX_KEY =
 
 export const DEFAULT_REPO = "3aKHP/endfield-data-pipeline";
 export const TABLE_ASSET_NAME = "endfield-tables.zip";
+export const WORLDVIEW_ASSET_NAME = "endfield-worldview.zip";
+export const STORY_CN_ASSET_NAME = "endfield-story-CN.zip";
 export const MANIFEST_ASSET_NAME = "manifest.json";
 
 export interface WorkdirPaths {
@@ -23,6 +25,7 @@ export interface WorkdirPaths {
   baselineDir: string;
   extractDir: string;
   candidateDir: string;
+  storyDir: string;
   distDir: string;
 }
 
@@ -34,6 +37,7 @@ export function resolveWorkdir(workdir: string): WorkdirPaths {
     baselineDir: join(root, "baseline"),
     extractDir: join(root, "extract"),
     candidateDir: join(root, "candidate"),
+    storyDir: join(root, "story"),
     distDir: join(root, "dist"),
   };
 }

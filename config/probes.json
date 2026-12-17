@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "minRecordCounts": {
     "tables/CharacterTable.json": 25,
     "tables/EnemyTable.json": 100,
@@ -8,8 +8,13 @@
     "i18n/EN.json": 100000,
     "i18n/JP.json": 100000,
     "i18n/TC.json": 100000,
-    "i18n/KR.json": 100000
+    "i18n/KR.json": 100000,
+    "worldview/prts/PrtsAllItem.json": 100,
+    "worldview/wiki/WikiEntryTable.json": 50,
+    "worldview/wiki/WikiEntryDataTable.json": 500,
+    "worldview/RichContentTable.json": 100
   },
+  "minStoryScenes": 5000,
   "keyProbes": [
     {
       "file": "tables/CharacterTable.json",
@@ -18,6 +23,14 @@
     {
       "file": "tables/CharProfessionTable.json",
       "minEntries": 4
+    },
+    {
+      "file": "worldview/prts/PrtsCategory.json",
+      "minEntries": 2
+    },
+    {
+      "file": "worldview/wiki/WikiCategoryTable.json",
+      "minEntries": 2
     }
   ]
 }
