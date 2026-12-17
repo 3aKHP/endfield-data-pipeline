@@ -1,0 +1,9 @@
+node_modules/
+work/
+dist/
+.env
+.env.local
+*.local.json
+CLAUDE.local.md
+dev/
+.DS_Store

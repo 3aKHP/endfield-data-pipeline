@@ -1,0 +1,8 @@
+# Legal & Copyright Notice
+
+- **Code**: Pipeline source code in this repository is licensed under the MIT License (see `LICENSE`).
+  - Format decoders (`src/formats/vfsCatalog.ts`, `src/formats/sparkBuffer.ts`) are inspired by and adapted from [mary-ext/endfield-kitchensink](https://github.com/mary-ext/endfield-kitchensink) (0BSD License).
+  - Launcher API endpoint discovery is informed by [daydreamer-json/ak-endfield-api-archive](https://github.com/daydreamer-json/ak-endfield-api-archive).
+- **Game Data**: All Arknights: Endfield game data distributed via GitHub Releases is copyright © Shanghai Hypergryph Network Technology Co., Ltd. (Hypergryph) / GRYPHLINE and its affiliates. It is not open-source licensed and is provided strictly for non-commercial fan creation, research, and community tooling.
+- **No Affiliation**: This project is unofficial and is not affiliated with, authorized, or endorsed by Hypergryph or GRYPHLINE.
+- **No Embedded Secrets**: Proprietary decryption keys are never committed to this repository; operators supply them at runtime via environment variables (`EFDP_VFS_KEY`).

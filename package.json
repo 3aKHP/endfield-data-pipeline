@@ -1,0 +1,23 @@
+{
+  "name": "endfield-data-pipeline",
+  "version": "0.1.0",
+  "description": "Automated data extraction, validation, and packaging pipeline for Arknights: Endfield (CN)",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "efdp": "./src/cli.ts"
+  },
+  "scripts": {
+    "efdp": "bun run src/cli.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "adm-zip": "^0.6.1"
+  },
+  "devDependencies": {
+    "@types/adm-zip": "^0.6.0",
+    "@types/bun": "latest",
+    "typescript": "^5.9.3"
+  }
+}

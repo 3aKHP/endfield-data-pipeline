@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "minRecordCounts": {
+    "tables/CharacterTable.json": 25,
+    "tables/EnemyTable.json": 100,
+    "tables/ItemTable.json": 500,
+    "i18n/CN.json": 100000,
+    "i18n/EN.json": 100000,
+    "i18n/JP.json": 100000,
+    "i18n/TC.json": 100000,
+    "i18n/KR.json": 100000
+  },
+  "keyProbes": [
+    {
+      "file": "tables/CharacterTable.json",
+      "keys": ["chr_0002_endminm", "chr_0003_endminf", "chr_0004_pelica", "chr_0005_chen"]
+    },
+    {
+      "file": "tables/CharProfessionTable.json",
+      "minEntries": 4
+    }
+  ]
+}

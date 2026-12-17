@@ -1,0 +1,47 @@
+name: Data Pipeline
+
+on:
+  schedule:
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force full rebuild even when res_version is unchanged"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Run full pipeline without publishing a GitHub Release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: efdp-data-pipeline
+  cancel-in-progress: false
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+      - run: bun install --frozen-lockfile
+      - run: bun test
+      - name: Run efdp pipeline
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EFDP_REPO: ${{ github.repository }}
+          EFDP_VFS_KEY: ${{ secrets.EFDP_VFS_KEY }}
+        run: |
+          ARGS=("--workdir" "work" "--repo" "$EFDP_REPO")
+          if [ "${{ inputs.force }}" = "true" ]; then
+            ARGS+=("--force")
+          fi
+          if [ "${{ inputs.dry_run }}" != "true" ]; then
+            ARGS+=("--execute")
+          fi
+          bun run src/cli.ts "${ARGS[@]}" run

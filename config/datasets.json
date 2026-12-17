@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "vfsGroup": {
+    "table": "42A8FCA6"
+  },
+  "tables": [
+    { "vfsPath": "Data/TableCfg/CharacterTable.bytes", "outPath": "tables/CharacterTable.json", "required": true },
+    { "vfsPath": "Data/TableCfg/EnemyTable.bytes", "outPath": "tables/EnemyTable.json", "required": true },
+    { "vfsPath": "Data/TableCfg/EnemyTemplateTable.bytes", "outPath": "tables/EnemyTemplateTable.json", "required": true },
+    { "vfsPath": "Data/TableCfg/EnemyDisplayInfoTable.bytes", "outPath": "tables/EnemyDisplayInfoTable.json", "required": true },
+    { "vfsPath": "Data/TableCfg/EquipTable.bytes", "outPath": "tables/EquipTable.json", "required": true },
+    { "vfsPath": "Data/TableCfg/EquipItemTable.bytes", "outPath": "tables/EquipItemTable.json", "required": true },
+    { "vfsPath": "Data/TableCfg/CharProfessionTable.bytes", "outPath": "tables/CharProfessionTable.json", "required": true },
+    { "vfsPath": "Data/TableCfg/CharTypeTable.bytes", "outPath": "tables/CharTypeTable.json", "required": true },
+    { "vfsPath": "Data/TableCfg/CharacterTagTable.bytes", "outPath": "tables/CharacterTagTable.json", "required": true },
+    { "vfsPath": "Data/TableCfg/ItemTable.bytes", "outPath": "tables/ItemTable.json", "required": true }
+  ],
+  "i18n": [
+    { "lang": "CN", "vfsPath": "Data/TableCfg/I18nTextTable_CN.bytes", "outPath": "i18n/CN.json", "required": true },
+    { "lang": "EN", "vfsPath": "Data/TableCfg/I18nTextTable_EN.bytes", "outPath": "i18n/EN.json", "required": true },
+    { "lang": "JP", "vfsPath": "Data/TableCfg/I18nTextTable_JP.bytes", "outPath": "i18n/JP.json", "required": true },
+    { "lang": "TC", "vfsPath": "Data/TableCfg/I18nTextTable_TC.bytes", "outPath": "i18n/TC.json", "required": true },
+    { "lang": "KR", "vfsPath": "Data/TableCfg/I18nTextTable_KR.bytes", "outPath": "i18n/KR.json", "required": true }
+  ]
+}
