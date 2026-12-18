@@ -126,21 +126,19 @@ function materialize(dir: string, work: string, name: string): string {
   return target;
 }
 
-/** Compare one keyed table between the two sides. `data` is the column judged. */
-function tableDiff(
-  db: Database,
-  table: "missions" | "sns" | "graph" | "tracks" | "resources",
-): SetDiff {
+/** Compare one keyed table between the two sides. `key` names its identifier column. */
+function tableDiff(db: Database, table: "missions" | "sns" | "graph" | "tracks" | "resources"): SetDiff {
+  const key = table === "resources" ? "path" : "id";
   const rows = (sql: string): string[] =>
-    (db.query(sql).all() as Array<{ id: string }>).map((r) => r.id);
+    (db.query(sql).all() as Array<Record<string, string>>).map((r) => r[key]!);
   const added = rows(
-    `select id from main.${table} where id not in (select id from base.${table}) order by id`,
+    `select ${key} from main.${table} where ${key} not in (select ${key} from base.${table}) order by ${key}`,
   );
   const removed = rows(
-    `select id from base.${table} where id not in (select id from main.${table}) order by id`,
+    `select ${key} from base.${table} where ${key} not in (select ${key} from main.${table}) order by ${key}`,
   );
   const changed = rows(
-    `select x.id from base.${table} x join main.${table} y on y.id=x.id where y.data is not x.data order by x.id`,
+    `select x.${key} from base.${table} x join main.${table} y on y.${key}=x.${key} where y.data is not x.data order by x.${key}`,
   );
   return sample(added, removed, changed);
 }
