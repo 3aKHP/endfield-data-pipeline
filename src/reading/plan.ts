@@ -1,8 +1,3 @@
-/**
- * Complete the selection plan: what the catalogs alone select, plus the
- * bundles the two path maps point at. With a stager, each part is staged as
- * soon as it is known; without one, the plan is only computed.
- */
 import type { Buffer } from "node:buffer";
 import type { VfsCatalog } from "../formats/vfsCatalog.js";
 import { DIALOG_ASSET, locate } from "./formats/locator.js";
@@ -17,6 +12,15 @@ import {
 } from "./select.js";
 import type { VfsDirectorySource } from "./source.js";
 import type { Stager } from "./stage.js";
+
+export interface PlanOptions {
+  /**
+   * Stage the table and JsonData inputs. The catalog check leaves them out:
+   * its fingerprint needs nothing but the two path maps, which cost a
+   * fraction of the bulk data.
+   */
+  data: boolean;
+}
 
 /** Read the two path maps through the source, in manifest order. */
 export function readMetadata(
@@ -36,16 +40,19 @@ export function readMetadata(
 export async function completePlan(
   source: VfsDirectorySource,
   stager: Stager | null,
+  options: PlanOptions = { data: true },
 ): Promise<Planned[]> {
   const catalogs = new Map<string, VfsCatalog>(
     GROUP_ORDER.map((group) => [group, source.catalog(group)]),
   );
   const fixed = fixedSelection(catalogs);
   const metadata = metadataSelection(catalogs);
-  if (stager) {
+  if (stager && options.data) {
     for (const group of new Set(fixed.map((p) => p.group))) {
       await stager.stage(group, ofGroup(fixed, group));
     }
+  }
+  if (stager) {
     for (const { group } of metadata) {
       await stager.stage(group, ofGroup(metadata, group));
     }
@@ -59,7 +66,7 @@ export async function completePlan(
     );
   }
   const bundles = bundleSelection(catalogs, location.found);
-  if (stager) {
+  if (stager && options.data) {
     for (const group of new Set(bundles.map((p) => p.group))) {
       await stager.stage(group, ofGroup(bundles, group));
     }

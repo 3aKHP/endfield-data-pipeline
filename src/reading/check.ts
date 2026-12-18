@@ -7,7 +7,7 @@
  * the full selection and compares the selected-input fingerprint. Only a real
  * build ever downloads the bulk data.
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StrictFetcher, type FetchStats } from "../cdn/strictRange.js";
@@ -107,6 +107,12 @@ export interface CheckOptions {
   fetcher?: StrictFetcher;
   resolve?: () => Promise<CdnLayout>;
   baseline?: Baseline;
+  /**
+   * Directory to stage into. A later build can resume from it instead of
+   * downloading the catalogs and path maps again. Left in place for the
+   * caller; without it a private temporary directory is used and removed.
+   */
+  stageDir?: string;
 }
 
 export async function checkReading(
@@ -117,7 +123,9 @@ export async function checkReading(
   const baseline = options.baseline ?? (await loadBaseline(options.repo ?? config.repo));
   const layout = await (options.resolve ?? resolveCdn)();
   const fetcher = options.fetcher ?? new StrictFetcher();
-  const work = mkdtempSync(join(tmpdir(), "efdp-check-"));
+  const own = options.stageDir === undefined;
+  const work = options.stageDir ?? mkdtempSync(join(tmpdir(), "efdp-check-"));
+  if (!own) mkdirSync(work, { recursive: true, mode: 0o700 });
   try {
     // Catalogs, the path maps and headroom for the string pool.
     requireFreeSpace(work, 512 * 2 ** 20, "the catalog check");
@@ -135,7 +143,9 @@ export async function checkReading(
       newest.manifest.rules !== RULES ||
       compareResVersion(newest.res, layout.versions.res) !== 0;
     const selected = needsFingerprint
-      ? selectedFingerprint(plannedEntries(await completePlan(source, stager)))
+      ? selectedFingerprint(
+          plannedEntries(await completePlan(source, stager, { data: false })),
+        )
       : null;
     const decision = decide({
       baseline: newest
@@ -170,6 +180,6 @@ export async function checkReading(
       elapsedMs: Math.round(performance.now() - clock),
     };
   } finally {
-    rmSync(work, { recursive: true, force: true });
+    if (own) rmSync(work, { recursive: true, force: true });
   }
 }

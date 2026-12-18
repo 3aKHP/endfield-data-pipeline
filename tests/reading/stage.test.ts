@@ -7,7 +7,7 @@ import { StrictFetcher, type StrictFetchOptions } from "../../src/cdn/strictRang
 import type { VfsFileEntry } from "../../src/formats/vfsCatalog.js";
 import { CdnStager, type CdnLayout } from "../../src/reading/cdn.js";
 import { GROUPS } from "../../src/reading/groups.js";
-import { GuardedStager, LocalStager } from "../../src/reading/stage.js";
+import { GuardedStager, Ledger, LocalStager } from "../../src/reading/stage.js";
 
 const CHUNK = "A".repeat(32);
 const OTHER = "B".repeat(32);
@@ -39,6 +39,32 @@ function temp(): string {
   return mkdtempSync(join(tmpdir(), "efdp-stage-"));
 }
 
+describe("the staging ledger", () => {
+  test("reports what is missing and merges what arrives in any order", () => {
+    const root = temp();
+    try {
+      const ledger = new Ledger(root);
+      const spans = (...pairs: Array<[number, number]>): Array<[number, number]> => pairs;
+      expect(ledger.missing("g", "c", 0, 10)).toEqual(spans([0, 10]));
+      ledger.record("g", "c", 4, 2);
+      ledger.record("g", "c", 0, 2);
+      ledger.record("g", "c", 2, 2);
+      expect(ledger.missing("g", "c", 0, 10)).toEqual(spans([6, 4]));
+      ledger.record("g", "c", 6, 4);
+      expect(ledger.missing("g", "c", 0, 10)).toEqual([]);
+      expect(ledger.missing("g", "c", 20, 5)).toEqual(spans([20, 5]));
+      // Another ledger over the same directory reads what was recorded.
+      expect(new Ledger(root).missing("g", "c", 0, 10)).toEqual([]);
+      expect(new Ledger(root).missing("g", "c", 0, 13)).toEqual(spans([10, 3]));
+      mkdirSync(join(root, "VFS", "g"), { recursive: true });
+      writeFileSync(join(root, "VFS", "g", "d.chk.ranges.json"), "[[10, 2], [0, 2]]");
+      expect(() => new Ledger(root).missing("g", "d", 0, 4)).toThrow("corrupt");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("staging a local copy", () => {
   test("copies merged ranges piece by piece and leaves the rest of the chunk empty", async () => {
     const root = temp();
@@ -65,7 +91,15 @@ describe("staging a local copy", () => {
       expect(slice(join(staged, `${CHUNK}.chk`), 0, 100).every((b) => b === 0)).toBe(true);
       expect(slice(join(staged, `${CHUNK}.chk`), 230, 69770).every((b) => b === 0)).toBe(true);
       expect(slice(join(staged, `${CHUNK}.chk`), 70000, 10).equals(source.subarray(70000, 70010))).toBe(true);
-      expect(stager.metrics).toEqual({ ranges: 2, pieces: 2, bytes: 140, catalogBytes: 7 });
+      expect(stager.metrics).toEqual({
+        ranges: 2,
+        pieces: 2,
+        bytes: 140,
+        reused: 0,
+        reusedBytes: 0,
+        catalogBytes: 7,
+        reusedCatalogs: 0,
+      });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -134,7 +168,64 @@ describe("staging from the CDN", () => {
       const staged = join(root, "stage", "VFS", GROUPS.tables, `${CHUNK}.chk`);
       expect(slice(staged, 500, 20 * MIB).equals(source.subarray(500, 500 + 20 * MIB))).toBe(true);
       expect(slice(staged, 0, 500).every((b) => b === 0)).toBe(true);
-      expect(stager.metrics).toEqual({ ranges: 1, pieces: 3, bytes: 20 * MIB, catalogBytes: 0 });
+      expect(stager.metrics).toEqual({
+        ranges: 1,
+        pieces: 3,
+        bytes: 20 * MIB,
+        reused: 0,
+        reusedBytes: 0,
+        catalogBytes: 0,
+        reusedCatalogs: 0,
+      });
+
+      // A second run over the same staging directory transfers nothing.
+      const resumed = new CdnStager(join(root, "stage"), layout(source.length), new StrictFetcher(options), 3);
+      ranges.length = 0;
+      await resumed.stage(GROUPS.tables, [entry("big", CHUNK, 500, 20 * MIB)]);
+      resumed.close();
+      expect(ranges).toHaveLength(0);
+      expect(resumed.metrics).toMatchObject({ ranges: 1, pieces: 3, reused: 3, reusedBytes: 20 * MIB, bytes: 0 });
+      expect(slice(staged, 500, 20 * MIB).equals(source.subarray(500, 500 + 20 * MIB))).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("an interrupted transfer is resumed, not repeated", async () => {
+    const root = temp();
+    try {
+      // Three entries far apart make three ranges, so three pieces.
+      const source = Buffer.alloc(400016);
+      let drop = true;
+      const options: StrictFetchOptions = {
+        fetcher: (async (_input: string | URL | Request, init: RequestInit = {}) => {
+          const header = new Headers(init.headers).get("Range")!;
+          const [start, end] = header.replace("bytes=", "").split("-").map(Number) as [number, number];
+          // The second piece is lost the first time, as a dropped connection would be.
+          if (start === 200000 && drop) {
+            drop = false;
+            return new Response("", { status: 503 });
+          }
+          return new Response(source.subarray(start, end + 1), {
+            status: 206,
+            headers: { "content-range": `bytes ${start}-${end}/${source.length}` },
+          });
+        }) as unknown as typeof fetch,
+      };
+      const entries = [entry("a", CHUNK, 0, 16), entry("b", CHUNK, 200000, 16), entry("c", CHUNK, 400000, 16)];
+      const first = new CdnStager(join(root, "stage"), layout(source.length), new StrictFetcher({ ...options, attempts: 1 }), 1);
+      await expect(first.stage(GROUPS.tables, entries)).rejects.toThrow("attempts");
+      first.close();
+      const staged = join(root, "stage", "VFS", GROUPS.tables, `${CHUNK}.chk`);
+      expect(slice(staged, 0, 16).equals(source.subarray(0, 16))).toBe(true);
+      expect(slice(staged, 200000, 16).every((byte) => byte === 0)).toBe(true);
+      // A new run fetches only what the ledger says is missing.
+      const second = new CdnStager(join(root, "stage"), layout(source.length), new StrictFetcher(options), 1);
+      await second.stage(GROUPS.tables, entries);
+      second.close();
+      expect(second.metrics).toMatchObject({ ranges: 3, pieces: 3, bytes: 32, reused: 1, reusedBytes: 16 });
+      expect(slice(staged, 200000, 16).equals(source.subarray(200000, 200016))).toBe(true);
+      expect(slice(staged, 400000, 16).equals(source.subarray(400000, 400016))).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -174,7 +265,10 @@ describe("staging from the CDN", () => {
       const stager = new CdnStager(join(root, "stage"), spec, new StrictFetcher(options), 1);
       await stager.putCatalog(GROUPS.tables);
       expect(slice(join(root, "stage", "VFS", GROUPS.tables, `${GROUPS.tables}.blc`), 0, bytes.length).equals(bytes)).toBe(true);
-      expect(stager.metrics.catalogBytes).toBe(bytes.length);
+      expect(stager.metrics).toMatchObject({ catalogBytes: bytes.length, reusedCatalogs: 0 });
+      // A catalog already staged with the indexed digest is not downloaded again.
+      await stager.putCatalog(GROUPS.tables);
+      expect(stager.metrics).toMatchObject({ catalogBytes: bytes.length, reusedCatalogs: 1 });
       await expect(stager.putCatalog(GROUPS.json)).rejects.toThrow("not part of the resolved layout");
     } finally {
       rmSync(root, { recursive: true, force: true });

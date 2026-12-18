@@ -6,7 +6,8 @@
  * agree with it and with each other before anything is downloaded, so a
  * version change in the middle of a build cannot mix inputs.
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   fetchLatestCnGame,
@@ -17,10 +18,12 @@ import { fetchResIndex, type ResIndexFileEntry, type ResIndexManifest } from "..
 import { StrictFetcher, mapLimit } from "../cdn/strictRange.js";
 import type { VfsFileEntry } from "../formats/vfsCatalog.js";
 import type { ReadingVersions } from "./contract.js";
-import { split } from "./formats/ranges.js";
 import { GROUP_ORDER, catalogPath } from "./groups.js";
 import {
+  Ledger,
   StageFiles,
+  divide,
+  emptyMetrics,
   rangesFor,
   type StageMetrics,
   type Stager,
@@ -116,10 +119,11 @@ function groupOf(layout: CdnLayout, group: string): CdnGroup {
   return spec;
 }
 
-/** Stage selected ranges straight from the CDN into a private directory. */
+/** Stage selected ranges straight from the CDN, resuming whatever is already in place. */
 export class CdnStager implements Stager {
-  readonly metrics: StageMetrics = { ranges: 0, pieces: 0, bytes: 0, catalogBytes: 0 };
+  readonly metrics: StageMetrics = emptyMetrics();
   private readonly files: StageFiles;
+  private readonly ledger: Ledger;
 
   constructor(
     stageRoot: string,
@@ -128,29 +132,37 @@ export class CdnStager implements Stager {
     private readonly concurrency: number,
   ) {
     this.files = new StageFiles(stageRoot);
+    this.ledger = new Ledger(stageRoot);
   }
 
+  /** Download the catalog unless a copy with the indexed digest is already staged. */
   async putCatalog(group: string): Promise<void> {
     const spec = groupOf(this.layout, group);
+    const target = catalogPath(this.files.root, group);
+    if (existsSync(target) && statSync(target).size === spec.blc.size) {
+      if (createHash("md5").update(readFileSync(target)).digest("hex").toUpperCase() === spec.blc.md5.toUpperCase()) {
+        this.metrics.reusedCatalogs++;
+        return;
+      }
+    }
     const bytes = await this.fetcher.whole(`${spec.base}/${group}.blc`, {
       size: spec.blc.size,
       md5: spec.blc.md5,
     });
-    const target = catalogPath(this.files.root, group);
     mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-    writeFileSync(target, bytes, { flag: "wx", mode: 0o600 });
+    writeFileSync(target, bytes, { mode: 0o600 });
     this.metrics.catalogBytes += bytes.length;
   }
 
   async stage(group: string, entries: readonly VfsFileEntry[]): Promise<void> {
     const spec = groupOf(this.layout, group);
-    const ranges = rangesFor(entries);
-    // `split` takes the cap as its second argument, so it cannot be handed to `flatMap` directly.
-    const pieces = ranges.flatMap((range) => split(range));
-    this.metrics.ranges += ranges.length;
+    const { pieces, pending } = divide(entries, this.ledger, group);
+    this.metrics.ranges += rangesFor(entries).length;
     this.metrics.pieces += pieces.length;
-    this.metrics.bytes += pieces.reduce((sum, piece) => sum + piece.length, 0);
-    await mapLimit(pieces, this.concurrency, async (piece) => {
+    this.metrics.reused += pieces.length - pending.length;
+    this.metrics.reusedBytes +=
+      pieces.reduce((sum, piece) => sum + piece.length, 0) - pending.reduce((sum, piece) => sum + piece.length, 0);
+    await mapLimit(pending, this.concurrency, async (piece) => {
       const total = spec.chunks.get(piece.chunkMd5);
       if (total === undefined) {
         throw new Error(
@@ -164,6 +176,8 @@ export class CdnStager implements Stager {
         total,
       );
       this.files.write(group, piece.chunkMd5, piece.offset, bytes);
+      this.ledger.record(group, piece.chunkMd5, piece.offset, piece.length);
+      this.metrics.bytes += piece.length;
     });
   }
 
