@@ -145,7 +145,8 @@ export class CdnStager implements Stager {
   async stage(group: string, entries: readonly VfsFileEntry[]): Promise<void> {
     const spec = groupOf(this.layout, group);
     const ranges = rangesFor(entries);
-    const pieces = ranges.flatMap(split);
+    // `split` takes the cap as its second argument, so it cannot be handed to `flatMap` directly.
+    const pieces = ranges.flatMap((range) => split(range));
     this.metrics.ranges += ranges.length;
     this.metrics.pieces += pieces.length;
     this.metrics.bytes += pieces.reduce((sum, piece) => sum + piece.length, 0);

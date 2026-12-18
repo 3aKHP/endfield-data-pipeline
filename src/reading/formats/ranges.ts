@@ -52,6 +52,7 @@ export function plan(
 
 /** Split a range into consecutive requests of at most `cap` bytes. */
 export function split(range: Slice, cap = DEFAULT_CAP): Slice[] {
+  if (!Number.isSafeInteger(cap) || cap < 1) throw new Error("invalid request cap");
   const out: Slice[] = [];
   for (let pos = range.offset; pos < range.offset + range.length; pos += cap) {
     out.push({

@@ -16,6 +16,7 @@ import {
   EXIT_UPDATE,
 } from "./exit.js";
 import { diffReading } from "./diff.js";
+import { DEFAULT_REPO } from "../config.js";
 import {
   MemoryWatcher,
   loadReadingConfig,
@@ -23,8 +24,10 @@ import {
   producerInfo,
   requireOption,
   type Arguments,
+  type ReadingConfig,
 } from "./config.js";
 import { publishReading } from "./publish.js";
+import type { DiffReport } from "./diff.js";
 
 const USAGE = `Usage: efdp reading <command> [options]
 
@@ -38,9 +41,10 @@ Commands:
              --report <file>               build report (default <out>.report.json)
   check    Compare the upstream inputs with the newest published snapshot
              [--repo <owner/name>]  [--report <file>]
-  run      check, then build in cdn mode when an update is available; never publishes
+  run      check, then build in cdn mode when an update is available or the inputs
+          drifted; never publishes. A drift also writes <out>.diff.json and exits 2
              --out <dir>  [--revision <N>]  [--keep-stage <dir>]
-             [--report <file>]  (the build report always goes to <out>.report.json)
+             [--repo <owner/name>]  [--report <file>]
   diff     Compare two snapshot packages by content
              --candidate <dir>  --baseline <dir|tag>  [--scopes id,id]  [--report <file>]
   publish  Publish a built snapshot; dry-run unless --execute
@@ -100,6 +104,11 @@ export async function runReadingCli(argv: readonly string[]): Promise<number> {
     );
     return EXIT_ERROR;
   }
+}
+
+/** Release repository from `--repo`, else `EFDP_REPO`, else the pipeline's own. Needs no secrets. */
+function resolveRepo(args: Arguments, config?: ReadingConfig): string {
+  return args.options["repo"] ?? config?.repo ?? process.env["EFDP_REPO"] ?? DEFAULT_REPO;
 }
 
 async function build(args: Arguments): Promise<number> {
@@ -178,11 +187,14 @@ async function run(args: Arguments): Promise<number> {
   const config = loadReadingConfig();
   const memory = new MemoryWatcher();
   const out = args.options["out"];
+  const repo = resolveRepo(args, config);
   try {
-    const checked = await checkReading(config, { repo: args.options["repo"] });
+    const checked = await checkReading(config, { repo });
     let built: BuildReport | null = null;
-    if (checked.status === "update_available") {
-      if (!out) throw new Error("an update is available: pass --out to build it");
+    let drift: DiffReport | null = null;
+    // A drift is built too, so the difference can be reported; it is never published from here.
+    if (checked.status === "update_available" || checked.status === "drift") {
+      if (!out) throw new Error(`${checked.status}: pass --out to build the candidate`);
       built = await buildReading({
         mode: "cdn",
         out,
@@ -198,13 +210,20 @@ async function run(args: Arguments): Promise<number> {
         runtime: { bun: Bun.version, peakRss: memory.stop() },
       });
     }
+    if (checked.status === "drift" && out && checked.baseline) {
+      drift = await diffReading({ candidate: out, baseline: checked.baseline.tag, repo });
+      writeReport(`${out.replace(/\/+$/, "")}.diff.json`, drift);
+    }
     const combined = {
       check: checked,
       build: built ? summary(built) : null,
+      drift: drift
+        ? { report: `${out}.diff.json`, baseline: drift.baseline, candidate: drift.candidate, tables: drift.tables }
+        : null,
       runtime: { bun: Bun.version, peakRss: memory.stop() },
     };
-    // A built candidate is ready to publish; nothing further is due here.
-    const status = built ? "built" : checked.status;
+    // An available update leaves a candidate ready to publish; a drift leaves it for review.
+    const status = built ? (drift ? "drift" : "built") : checked.status;
     const report = { status, ...combined };
     writeReport(args.options["report"], report);
     process.stdout.write(JSON.stringify(report, null, 2) + "\n");
@@ -215,12 +234,11 @@ async function run(args: Arguments): Promise<number> {
 }
 
 async function diff(args: Arguments): Promise<number> {
-  const config = loadReadingConfig();
   const scopes = args.options["scopes"]?.split(",").map((s) => s.trim()).filter(Boolean);
   const report = await diffReading({
     candidate: requireOption(args, "candidate"),
     baseline: requireOption(args, "baseline"),
-    repo: args.options["repo"] ?? config.repo,
+    repo: resolveRepo(args),
     scopes,
   });
   const path = args.options["report"];
@@ -230,10 +248,9 @@ async function diff(args: Arguments): Promise<number> {
 }
 
 async function publish(args: Arguments): Promise<number> {
-  const config = loadReadingConfig();
   const report = await publishReading({
     dir: requireOption(args, "dir"),
-    repo: args.options["repo"] ?? config.repo,
+    repo: resolveRepo(args),
     execute: args.flags.has("execute"),
     revision: args.options["revision"] === undefined ? undefined : positiveInteger(args, "revision", 1),
     registerBaseline: args.flags.has("register-baseline"),

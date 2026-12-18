@@ -111,7 +111,7 @@ export class LocalStager implements Stager {
   async stage(group: string, entries: readonly VfsFileEntry[]): Promise<void> {
     const ranges = rangesFor(entries);
     track(this.metrics, ranges);
-    for (const piece of ranges.flatMap(split)) {
+    for (const piece of ranges.flatMap((range) => split(range))) {
       this.files.write(group, piece.chunkMd5, piece.offset, this.read(group, piece));
     }
   }
