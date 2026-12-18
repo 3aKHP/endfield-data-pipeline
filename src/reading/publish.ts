@@ -194,17 +194,41 @@ interface ReleaseState {
   assets: Array<{ name: string; size: number }>;
 }
 
+/** The two flags a draft-aware gh read reports for a release. */
+interface ReleaseFlags {
+  draft: boolean;
+  prerelease: boolean;
+}
+
+/** The exact command that removes a leftover draft and its tag. */
+const deleteCommand = (tag: string, repo: string) =>
+  `gh release delete ${tag} --repo ${repo} --yes --cleanup-tag`;
+
 /** Whether a gh answer explicitly names its target as missing. */
 function isNotFound(error: unknown): boolean {
   return /not found/i.test(error instanceof Error ? error.message : String(error));
 }
 
 /**
- * Read a release's flags and assets through the authenticated gh CLI. This is
- * both the final confirmation's view and the only evidence a cleanup is
- * allowed to act on.
+ * Read a release's flags with `gh release view`. This is the lookup that sees
+ * drafts: the by-tag REST call answers published releases only, while gh falls
+ * back to listing releases (which includes drafts for push access) and
+ * matching the tag name. A cleanup therefore reads its evidence here.
  */
-async function readRelease(gh: { run: typeof runGh }, repo: string, tag: string): Promise<ReleaseState> {
+async function readReleaseFlags(gh: { run: typeof runGh }, repo: string, tag: string): Promise<ReleaseFlags> {
+  const payload = JSON.parse(
+    await gh.run(["release", "view", tag, "--repo", repo, "--json", "isDraft,isPrerelease"]),
+  ) as { isDraft?: unknown; isPrerelease?: unknown };
+  return { draft: payload.isDraft === true, prerelease: payload.isPrerelease === true };
+}
+
+/**
+ * Read a release's flags and assets through the authenticated by-tag REST
+ * call. That call answers published releases only, which is exactly right for
+ * the final confirmation: the release was just made public, and this payload
+ * is where `make_latest` and the asset sizes live.
+ */
+async function readPublishedRelease(gh: { run: typeof runGh }, repo: string, tag: string): Promise<ReleaseState> {
   const payload = JSON.parse(
     await gh.run(["api", `repos/${repo}/releases/tags/${tag}`]),
   ) as Partial<Omit<ReleaseState, "latest">> & { make_latest?: unknown };
@@ -221,9 +245,15 @@ async function readRelease(gh: { run: typeof runGh }, repo: string, tag: string)
  * tag is absent. An explicit "not found" is absence; any other failure is an
  * unknown state: it is retried, and then fails the attempt. Absence is never
  * inferred from an error, so nothing downstream can act as if a release that
- * was never proven absent did not exist.
+ * was never proven absent did not exist. When the target exists, `classify`
+ * may add a precise note about what is sitting there.
  */
-async function assertFree(gh: { run: typeof runGh }, args: string[], subject: string): Promise<void> {
+async function assertFree(
+  gh: { run: typeof runGh },
+  args: string[],
+  subject: string,
+  classify?: () => Promise<string>,
+): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     try {
       await gh.run(args);
@@ -238,23 +268,46 @@ async function assertFree(gh: { run: typeof runGh }, args: string[], subject: st
       }
       continue;
     }
-    throw new Error(`${subject} already exists; a tag is never overwritten`);
+    let note = "";
+    if (classify) {
+      try {
+        note = ` ${await classify()}`;
+      } catch {
+        // The plain refusal is already safe.
+      }
+    }
+    throw new Error(`${subject} already exists; a tag is never overwritten${note}`);
   }
 }
 
 /** Describe what a failed publication leaves behind, from the verified state. */
-function leftoverNote(tag: string, created: boolean, state: ReleaseState | null | undefined): string {
+function leftoverNote(
+  tag: string,
+  repo: string,
+  created: boolean,
+  state: ReleaseFlags | null | undefined,
+): string {
+  const remove = deleteCommand(tag, repo);
   if (state === undefined) {
-    return `the current state of ${tag} could not be read; ` +
-      (created ? "the draft this run created" : "a release") + " may be left in the repository";
+    // The draft-aware lookup itself could not be answered, so what is there
+    // is unknown; never claim the repository is clean on that basis.
+    return created
+      ? `a draft this run created may be left in the repository; check it and, ` +
+          `if it is there, remove it with "${remove}"`
+      : `the state of ${tag} could not be read; check whether a release is ` +
+          `left and remove it with "${remove}"`;
   }
   if (state === null) {
-    return `no release ${tag} exists; this run leaves nothing behind`;
+    // `gh release view` sees drafts too, so null means nothing is visible.
+    return `no release or draft ${tag} is visible to this account; nothing is left behind`;
   }
   const kind = state.draft ? "draft release" : state.prerelease ? "prerelease" : "regular release";
   return created
     ? `the ${kind} ${tag} stays; only a release still in draft state is removed`
-    : `the ${kind} ${tag} predates this run and stays untouched`;
+    : state.draft
+      ? `the draft release ${tag} predates this run and stays untouched; ` +
+          `if it is yours, remove it with "${remove}"`
+      : `the ${kind} ${tag} predates this run and stays untouched`;
 }
 
 export async function publishReading(options: PublishOptions): Promise<PublishReport> {
@@ -300,7 +353,18 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
     return { ...summary, execute: false, steps, publishedAt: null };
   }
 
-  await assertFree(gh, ["release", "view", tag, "--repo", options.repo], `release ${tag}`);
+  await assertFree(
+    gh,
+    ["release", "view", tag, "--repo", options.repo],
+    `release ${tag}`,
+    async () => {
+      const flags = await readReleaseFlags(gh, options.repo, tag);
+      return flags.draft
+        ? "— it is a draft this run did not create, probably left by an earlier failed run; " +
+            `remove it with "${deleteCommand(tag, options.repo)}" and retry`
+        : "";
+    },
+  );
   await assertFree(gh, ["api", `repos/${options.repo}/git/ref/tags/${tag}`], `tag ${tag}`);
   const assets = READING_ASSETS.map((name) => join(options.dir, name));
   const notes = renderReleaseNotes(manifest, coverage);
@@ -357,7 +421,7 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
     // (re-checked here because the three `--latest=false` flags are all the
     // rest of that guarantee rests on), and still lists exactly the verified
     // assets, byte sizes included.
-    const release = await readRelease(gh, options.repo, tag);
+    const release = await readPublishedRelease(gh, options.repo, tag);
     const expected = READING_ASSETS.map((name) => ({
       name,
       size: statSync(join(options.dir, name)).size,
@@ -380,11 +444,12 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
   } catch (error) {
     if (!isPublic) {
       const reason = error instanceof Error ? error.message : String(error);
-      // What a fresh authenticated read says exists right now: null when
-      // nothing is there, undefined when the state cannot be read.
-      let state: ReleaseState | null | undefined;
+      // What a fresh draft-aware read (`gh release view`, which also sees
+      // drafts) says exists right now: null when nothing is there, undefined
+      // when the state cannot be read.
+      let state: ReleaseFlags | null | undefined;
       try {
-        state = await readRelease(gh, options.repo, tag);
+        state = await readReleaseFlags(gh, options.repo, tag);
       } catch (readError) {
         state = isNotFound(readError) ? null : undefined;
       }
@@ -408,7 +473,7 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
         throw error;
       }
       throw new Error(
-        `publication failed (${reason}); nothing was removed: ${leftoverNote(tag, created, state)}`,
+        `publication failed (${reason}); nothing was removed: ${leftoverNote(tag, options.repo, created, state)}`,
       );
     }
     throw error;

@@ -240,13 +240,14 @@ describe("publication rules", () => {
 
   /**
    * A gh pair that records every call and models one release: `create` brings
-   * it into the draft state, `edit` flags advance it, and every
-   * `releases/tags/<tag>` read reports the state at that moment — so a
-   * cleanup read sees what a real run would see. Existence probes answer
-   * "not found" until the release exists, after `fail.probe` transient
-   * failures; `fail.preexisting` puts a release there before the run.
-   * `fail.stuck` simulates gh flags that stopped working: `"latest"` ignores
-   * only `--latest=false`, `"all"` ignores every edit flag.
+   * it into the draft state, `edit` flags advance it, every
+   * `releases/tags/<tag>` read reports the state at that moment, and
+   * `view --json isDraft,isPrerelease` — the draft-aware lookup — reports the
+   * flags. Existence probes answer "not found" until the release exists,
+   * after `fail.probe` transient failures; `fail.preexisting` puts a release
+   * there before the run; `fail.flagsRead` makes the flags read fail
+   * transiently. `fail.stuck` simulates gh flags that stopped working:
+   * `"latest"` ignores only `--latest=false`, `"all"` ignores every edit flag.
    */
   function fakeGh(
     sizes: Map<string, number>,
@@ -258,6 +259,7 @@ describe("publication rules", () => {
       stuck?: "latest" | "all";
       preexisting?: FakeRelease;
       createdState?: Partial<FakeRelease>;
+      flagsRead?: boolean;
     } = {},
   ): GhPair & { calls: string[][] } {
     const calls: string[][] = [];
@@ -274,6 +276,11 @@ describe("publication rules", () => {
       calls.push(args);
       const [kind, verb] = args;
       if (kind === "release" && verb === "view") {
+        if (args.includes("--json")) {
+          if (fail.flagsRead) throw transient(args);
+          if (state === null) throw notFound(args);
+          return JSON.stringify({ isDraft: state.draft, isPrerelease: state.prerelease });
+        }
         if (probeFails > 0) {
           probeFails -= 1;
           throw transient(args);
@@ -441,6 +448,8 @@ describe("publication rules", () => {
     try {
       const gh = fakeGh(sizes, { edit: "first" });
       await expect(publish(dir, gh)).rejects.toThrow(/gh release edit .* failed/);
+      // The cleanup found the draft through the draft-aware flags read.
+      expect(gh.calls.some((a) => a[0] === "release" && a[1] === "view" && a.includes("--json"))).toBe(true);
       expect(gh.calls.some((a) => a[0] === "release" && a[1] === "delete")).toBe(true);
     } finally {
       cleanup();
@@ -472,7 +481,7 @@ describe("publication rules", () => {
       // This run's create never returned, so nothing of this run is deleted.
       expect(gh.calls.some((a) => a[0] === "release" && a[1] === "delete")).toBe(false);
       expect(error!.message).toMatch(/nothing was removed/);
-      expect(error!.message).toMatch(/no release .* exists; this run leaves nothing behind/);
+      expect(error!.message).toMatch(/no release or draft .* is visible to this account; nothing is left behind/);
       expect(error!.message).not.toMatch(/are still in the repository/);
     } finally {
       cleanup();
@@ -508,6 +517,47 @@ describe("publication rules", () => {
       const error = await publish(dir, gh).then(() => null, (e: Error) => e);
       expect(error).not.toBeNull();
       expect(error!.message).toMatch(/release reading-fixture_1_main_1-r1 already exists/);
+      expect(error!.message).not.toMatch(/it is a draft/);
+      expect(gh.calls.some((a) => a[0] === "release" && a[1] === "delete")).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a leftover draft from an earlier run is refused with the command that removes it", async () => {
+    const { dir, sizes, cleanup } = prepareExecution("stray-draft");
+    try {
+      // The probe finds a draft this run did not create: refused, never
+      // deleted automatically, and the operator is told how to remove it.
+      const gh = fakeGh(sizes, { preexisting: releaseOf(sizes) });
+      const error = await publish(dir, gh).then(() => null, (e: Error) => e);
+      expect(error).not.toBeNull();
+      expect(error!.message).toMatch(/release reading-fixture_1_main_1-r1 already exists/);
+      expect(error!.message).toMatch(/it is a draft this run did not create/);
+      expect(error!.message).toContain(
+        "gh release delete reading-fixture_1_main_1-r1 --repo example/none --yes --cleanup-tag",
+      );
+      expect(gh.calls.some((a) => a[0] === "release" && a[1] === "delete")).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("an unreadable state is reported as a draft that may be left, with the command", async () => {
+    const { dir, sizes, cleanup } = prepareExecution("unreadable");
+    try {
+      // The edit fails and the draft-aware read the cleanup depends on fails
+      // too: nothing may be deleted on that basis, and the message may not
+      // claim the repository is clean.
+      const gh = fakeGh(sizes, { edit: "first", flagsRead: true });
+      const error = await publish(dir, gh).then(() => null, (e: Error) => e);
+      expect(error).not.toBeNull();
+      expect(error!.message).toMatch(/gh release edit .* failed/);
+      expect(error!.message).toMatch(/nothing was removed/);
+      expect(error!.message).toMatch(/a draft this run created may be left in the repository/);
+      expect(error!.message).toContain(
+        "gh release delete reading-fixture_1_main_1-r1 --repo example/none --yes --cleanup-tag",
+      );
       expect(gh.calls.some((a) => a[0] === "release" && a[1] === "delete")).toBe(false);
     } finally {
       cleanup();
