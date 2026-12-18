@@ -305,8 +305,11 @@ function leftoverNote(
   return created
     ? `the ${kind} ${tag} stays; only a release still in draft state is removed`
     : state.draft
-      ? `the draft release ${tag} predates this run and stays untouched; ` +
-          `if it is yours, remove it with "${remove}"`
+      // Unreachable in a normal run: the probes proved the tag free right
+      // before the create call, so a draft now would already be owned. Kept
+      // attribution-neutral for the race in which something else created it.
+      ? `a draft ${tag} exists; it may be this run's if the create call failed ` +
+          `midway, or an earlier run's leftover; remove it with "${remove}"`
       : `the ${kind} ${tag} predates this run and stays untouched`;
 }
 
@@ -372,18 +375,21 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
   const work = mkdtempSync(join(tmpdir(), "efdp-publish-"));
   // Once the release is public it stays: a later hiccup must not retract it.
   let isPublic = false;
-  // Whether `gh release create` returned. Before that, nothing of this run
-  // exists — and nothing of this run may be deleted.
+  // Whether this run owns whatever exists under the tag. It is set once both
+  // probes have proven the tag free, and before the create call: gh creates
+  // the release and then uploads the assets, so it can exit non-zero with the
+  // draft already in place — and a release that appears after the probes
+  // proved the tag free can only be this run's.
   let created = false;
   try {
     const notesFile = join(work, "notes.md");
     writeFileSync(notesFile, notes, { mode: 0o600 });
     const target = manifest.producer.commit ? ["--target", manifest.producer.commit] : [];
+    created = true;
     await gh.run([
       "release", "create", tag, ...assets, "--repo", options.repo, "--title", title,
       "--notes-file", notesFile, "--draft", "--latest=false", ...target,
     ]);
-    created = true;
     steps.push("draft release with the three assets");
     await gh.run(["release", "edit", tag, "--repo", options.repo, "--draft=false", "--prerelease", "--latest=false"]);
     steps.push("exposed as a prerelease, which consumers ignore");

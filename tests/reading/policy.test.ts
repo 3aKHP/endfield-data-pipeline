@@ -246,20 +246,25 @@ describe("publication rules", () => {
    * flags. Existence probes answer "not found" until the release exists,
    * after `fail.probe` transient failures; `fail.preexisting` puts a release
    * there before the run; `fail.flagsRead` makes the flags read fail
-   * transiently. `fail.stuck` simulates gh flags that stopped working:
-   * `"latest"` ignores only `--latest=false`, `"all"` ignores every edit flag.
+   * transiently; `fail.createMidway` makes `create` exit non-zero after the
+   * draft is in place, like a failed asset upload; `fail.confirmRead` makes
+   * the by-tag confirmation read fail transiently. `fail.stuck` simulates gh
+   * flags that stopped working: `"latest"` ignores only `--latest=false`,
+   * `"all"` ignores every edit flag.
    */
   function fakeGh(
     sizes: Map<string, number>,
     fail: {
       probe?: number;
       create?: boolean;
+      createMidway?: boolean;
       edit?: "first" | "second";
       delete?: boolean;
       stuck?: "latest" | "all";
       preexisting?: FakeRelease;
       createdState?: Partial<FakeRelease>;
       flagsRead?: boolean;
+      confirmRead?: number;
     } = {},
   ): GhPair & { calls: string[][] } {
     const calls: string[][] = [];
@@ -297,6 +302,10 @@ describe("publication rules", () => {
         throw notFound(args);
       }
       if (kind === "api" && args[1]?.endsWith("/releases/tags/reading-fixture_1_main_1-r1")) {
+        if (fail.confirmRead !== undefined && fail.confirmRead > 0) {
+          fail.confirmRead -= 1;
+          throw transient(args);
+        }
         if (state === null) throw notFound(args);
         return JSON.stringify({
           draft: state.draft,
@@ -306,6 +315,10 @@ describe("publication rules", () => {
         });
       }
       if (kind === "release" && verb === "create") {
+        if (fail.createMidway) {
+          state = releaseOf(sizes, fail.createdState);
+          throw new Error(`gh ${args.join(" ")} failed (exit 1): upload of endfield.sqlite.gz failed`);
+        }
         if (fail.create || state !== null) {
           throw new Error(`gh ${args.join(" ")} failed (exit 1): HTTP 422: already_exists`);
         }
@@ -483,6 +496,21 @@ describe("publication rules", () => {
       expect(error!.message).toMatch(/nothing was removed/);
       expect(error!.message).toMatch(/no release or draft .* is visible to this account; nothing is left behind/);
       expect(error!.message).not.toMatch(/are still in the repository/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a create that fails midway leaves a draft this run owns and removes", async () => {
+    const { dir, sizes, cleanup } = prepareExecution("midway");
+    try {
+      // gh creates the draft and then uploads the assets: an upload failure
+      // exits non-zero with the draft already in place. The probes proved the
+      // tag free moments earlier, so the draft is this run's and the cleanup
+      // removes it without a manual step.
+      const gh = fakeGh(sizes, { createMidway: true });
+      await expect(publish(dir, gh)).rejects.toThrow(/gh release create .* failed/);
+      expect(gh.calls.some((a) => a[0] === "release" && a[1] === "delete")).toBe(true);
     } finally {
       cleanup();
     }
