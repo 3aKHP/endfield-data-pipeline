@@ -10,9 +10,9 @@ import { sanitizeTagSegment } from "../config.js";
 
 export const READING_SCHEMA = "efdp-reading/v1";
 /** Extraction rule revision this code implements. Bump whenever a change alters what a database contains or how it is structured. */
-export const RULES = 1;
+export const RULES = 2;
 /** Rule revisions this code can build and verify. */
-export const SUPPORTED_RULES: readonly number[] = [1];
+export const SUPPORTED_RULES: readonly number[] = [2];
 export const READING_REGION = "CN";
 export const READING_MANIFEST_NAME = "endfield.sqlite.manifest.json";
 export const READING_COVERAGE_NAME = "endfield.sqlite.coverage.json";

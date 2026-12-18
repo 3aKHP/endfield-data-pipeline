@@ -36,7 +36,7 @@
 ```json
 {
   "schema": "efdp-reading/v1",
-  "rules": 1,
+  "rules": 2,
   "region": "CN",
   "versions": {
     "launcher": "1.7.2",
@@ -143,7 +143,7 @@ CREATE INDEX scene ON script(id);
 {
   "schema": "efdp-reading/v1",
   "snapshot": "<与清单相同>",
-  "rules": 1,
+  "rules": 2,
   "region": "CN",
   "selected": "<与清单相同>",
   "counts": {
