@@ -11,7 +11,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ghSucceeds, runGh } from "../github.js";
-import { loadBaseline, type Published } from "./baseline.js";
+import { loadBaseline, type Baseline, type Published } from "./baseline.js";
 import {
   READING_ASSETS,
   READING_COVERAGE_MAX_BYTES,
@@ -143,6 +143,8 @@ export interface PublishOptions {
   registerBaseline: boolean;
   /** Build report of the package. Defaults to `<dir>.report.json`. */
   report?: string;
+  /** Published baseline, for callers that already hold one. Read from the repository otherwise. */
+  baseline?: Baseline;
 }
 
 export interface PublishReport {
@@ -184,7 +186,7 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
       );
     }
   }
-  const baseline = await loadBaseline(options.repo);
+  const baseline = options.baseline ?? (await loadBaseline(options.repo));
   const verdict = judgePublication(manifest, baseline.newest, options.revision, options.registerBaseline);
   if (!verdict.ok) throw new Error(verdict.reason);
   const tag = verdict.tag;

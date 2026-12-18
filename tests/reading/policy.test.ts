@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { RULES, type ReadingManifest } from "../../src/reading/contract.js";
 import { decide } from "../../src/reading/check.js";
 import type { Published } from "../../src/reading/baseline.js";
-import { judgePublication, renderReleaseNotes } from "../../src/reading/publish.js";
+import { judgePublication, publishReading, renderReleaseNotes } from "../../src/reading/publish.js";
+import { EMPTY_BASELINE } from "../../src/reading/baseline.js";
 import { buildFixture } from "../../src/reading/fixture.js";
 import { parseCoverage } from "../../src/reading/contract.js";
 
@@ -129,6 +132,32 @@ describe("publication rules", () => {
     // Changed rules on the same inputs count as new content.
     const rules = withIdentity(first, { rules: RULES, revision: 2 });
     expect(judgePublication(rules, newest, 2, false)).toMatchObject({ ok: false });
+  });
+
+  test("a dry run verifies the package, judges it and creates nothing", async () => {
+    const dir = join(tmpdir(), `efdp-policy-${process.pid}`);
+    try {
+      fixture.write(dir);
+      await expect(
+        publishReading({ dir, repo: "example/none", execute: false, registerBaseline: false, baseline: EMPTY_BASELINE }),
+      ).rejects.toThrow("--register-baseline");
+      const plan = await publishReading({
+        dir,
+        repo: "example/none",
+        execute: false,
+        registerBaseline: true,
+        baseline: EMPTY_BASELINE,
+      });
+      expect(plan).toMatchObject({ execute: false, kind: "first", snapshot: first.snapshot, publishedAt: null });
+      expect(plan.steps.at(-1)).toMatch(/nothing was created/);
+      // A damaged package never reaches the decision.
+      writeFileSync(join(dir, "endfield.sqlite.gz"), readFileSync(join(dir, "endfield.sqlite.gz")).subarray(0, 2000));
+      await expect(
+        publishReading({ dir, repo: "example/none", execute: true, registerBaseline: true, baseline: EMPTY_BASELINE }),
+      ).rejects.toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("release notes name the versions, the identity and the digests", () => {
