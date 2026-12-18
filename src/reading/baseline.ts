@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { runGh } from "../github.js";
 import {
   READING_MANIFEST_NAME,
+  ReadingContractError,
   compareResVersion,
   parseManifest,
   parseReadingTag,
@@ -42,11 +43,26 @@ export interface Baseline {
 
 export const EMPTY_BASELINE: Baseline = { newest: null, tags: [], skipped: [] };
 
-/** Read the manifest of a published release into a private temporary directory. */
-export async function fetchManifest(repo: string, tag: string): Promise<ReadingManifest> {
+/** The gh runner the release reads go through; injectable for tests. */
+export interface GhRunner {
+  run: typeof runGh;
+}
+
+const ghCli: GhRunner = { run: runGh };
+
+/** Attempts allowed for one manifest download before the attempt fails. */
+const MANIFEST_ATTEMPTS = 3;
+
+/**
+ * Download a release's manifest asset and return its text. A failed download
+ * is retried a bounded number of times and then fails the whole attempt with
+ * an error naming the release: the newest published release being unreadable
+ * must never silently downgrade the baseline to an older one.
+ */
+async function downloadManifest(repo: string, tag: string, gh: GhRunner): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), "efdp-manifest-"));
   try {
-    await runGh([
+    const args = [
       "release",
       "download",
       tag,
@@ -56,21 +72,53 @@ export async function fetchManifest(repo: string, tag: string): Promise<ReadingM
       READING_MANIFEST_NAME,
       "--dir",
       dir,
-    ]);
-    return parseManifest(JSON.parse(readFileSync(join(dir, READING_MANIFEST_NAME), "utf8")));
+    ];
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await gh.run(args);
+        return readFileSync(join(dir, READING_MANIFEST_NAME), "utf8");
+      } catch (error) {
+        if (attempt >= MANIFEST_ATTEMPTS) {
+          const reason = error instanceof Error ? error.message : String(error);
+          throw new Error(
+            `cannot download the manifest of ${tag} after ${MANIFEST_ATTEMPTS} attempts (${reason})`,
+          );
+        }
+      }
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
+/** Read the manifest of a published release: downloaded with retries, then validated. */
+export async function fetchManifest(
+  repo: string,
+  tag: string,
+  gh: GhRunner = ghCli,
+): Promise<ReadingManifest> {
+  return parseManifest(JSON.parse(await downloadManifest(repo, tag, gh)));
+}
+
 /** Newest release whose manifest is readable and agrees with its tag. */
-export async function newestPublished(repo: string, tags: Baseline["tags"]): Promise<Published | null> {
+export async function newestPublished(
+  repo: string,
+  tags: Baseline["tags"],
+  gh: GhRunner = ghCli,
+): Promise<Published | null> {
   for (const { tag } of [...tags].reverse()) {
     let manifest: ReadingManifest;
     try {
-      manifest = await fetchManifest(repo, tag);
-    } catch {
-      continue;
+      manifest = await fetchManifest(repo, tag, gh);
+    } catch (error) {
+      if (error instanceof ReadingContractError || error instanceof SyntaxError) {
+        // The asset is there but is not a manifest this code can trust;
+        // this release is skipped, not the failure.
+        continue;
+      }
+      // A fetch that still fails after its retries fails the whole attempt:
+      // it is never read as "no newer baseline exists".
+      throw error;
     }
     const parsed = parseReadingTag(tag)!;
     if (
@@ -84,10 +132,10 @@ export async function newestPublished(repo: string, tags: Baseline["tags"]): Pro
   return null;
 }
 
-export async function loadBaseline(repo: string): Promise<Baseline> {
+export async function loadBaseline(repo: string, gh: GhRunner = ghCli): Promise<Baseline> {
   let rows: ReleaseRow[];
   try {
-    const output = await runGh([
+    const output = await gh.run([
       "release",
       "list",
       "--repo",
