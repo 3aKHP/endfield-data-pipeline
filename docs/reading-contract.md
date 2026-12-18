@@ -139,6 +139,8 @@ CREATE INDEX scene ON script(id);
 
 ## 6. 覆盖统计
 
+下例仅展示字段形状；其中为 0 的数值是占位，不是可发布的实例（第 9 节要求任何计数不得为 0）。
+
 ```json
 {
   "schema": "efdp-reading/v1",
