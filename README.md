@@ -50,7 +50,7 @@ bun run efdp reading diff --candidate work/reading --baseline reading-<资源版
 bun run efdp reading publish --dir work/reading --execute
 ```
 
-发布分三步：先建立草稿并上传三件资产，再以预发布状态匿名下载并复验，最后转为正式 Release。预发布对消费端不可见，因此校验失败的包不会被任何消费者取到。
+发布分三步：先建立草稿并上传三件资产，再以预发布状态匿名下载并复验，最后转为正式 Release。发现只考虑已发布且非预发布的 Release，因此遵循发现规则的消费端不会选中校验失败的包。
 
 构建只接受精确的 `206` 响应，对超时、`429` 和 `5xx` 做有界退避，并限制并发、请求数、下载量和暂存空间。除 VFS 密钥外，读取对话资产容器还需要一组容器参数，通过环境变量 `EF_BUNDLE_FILE` 指向的文件提供。
 
