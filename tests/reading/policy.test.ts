@@ -9,7 +9,7 @@ import { judgePublication, publishReading, renderReleaseNotes } from "../../src/
 import { EMPTY_BASELINE } from "../../src/reading/baseline.js";
 import { buildFixture } from "../../src/reading/fixture.js";
 import { parseCoverage } from "../../src/reading/contract.js";
-import { ghSucceeds, runGh } from "../../src/github.js";
+import { runGh } from "../../src/github.js";
 import type { downloadAnonymous } from "../../src/reading/download.js";
 
 const manifestOf = (build: ReturnType<typeof buildFixture>): ReadingManifest => build.manifest;
@@ -208,33 +208,115 @@ describe("publication rules", () => {
 
   type GhPair = NonNullable<Parameters<typeof publishReading>[0]["gh"]>;
 
-  /** A gh pair that records every call and answers release reads from `release`. */
+  /** The release as the fake's authenticated reads report it. */
+  interface FakeRelease {
+    draft: boolean;
+    prerelease: boolean;
+    makeLatest: string;
+    assets: Array<{ name: string; size: number }>;
+  }
+
+  /** The state `create` brings a release into, overridable per test. */
+  const releaseOf = (sizes: Map<string, number>, over: Partial<FakeRelease> = {}): FakeRelease => ({
+    draft: true,
+    prerelease: false,
+    makeLatest: "false",
+    assets: [...sizes].map(([name, size]) => ({ name, size })),
+    ...over,
+  });
+
+  /**
+   * A gh pair that records every call and models one release: `create` brings
+   * it into the draft state, `edit` flags advance it, and every
+   * `releases/tags/<tag>` read reports the state at that moment — so a
+   * cleanup read sees what a real run would see. Existence probes answer
+   * "not found" until the release exists, after `fail.probe` transient
+   * failures; `fail.preexisting` puts a release there before the run.
+   * `fail.stuck` simulates gh flags that stopped working: `"latest"` ignores
+   * only `--latest=false`, `"all"` ignores every edit flag.
+   */
   function fakeGh(
-    release: unknown,
-    fail: { create?: boolean; edit?: boolean; delete?: boolean } = {},
+    sizes: Map<string, number>,
+    fail: {
+      probe?: number;
+      create?: boolean;
+      edit?: "first" | "second";
+      delete?: boolean;
+      stuck?: "latest" | "all";
+      preexisting?: FakeRelease;
+      createdState?: Partial<FakeRelease>;
+    } = {},
   ): GhPair & { calls: string[][] } {
     const calls: string[][] = [];
+    let state: FakeRelease | null = fail.preexisting ?? null;
+    let tagExists = fail.preexisting !== undefined;
+    let probeFails = fail.probe ?? 0;
+    let edits = 0;
+    const editFlagsWork = fail.stuck === undefined || fail.stuck === "latest";
+    const transient = (args: string[]) =>
+      new Error(`gh ${args.join(" ")} failed (exit 1): dial tcp: connection refused`);
+    const notFound = (args: string[]) =>
+      new Error(`gh ${args.join(" ")} failed (exit 1): Not Found (HTTP 404)`);
     const run = (async (args: string[]) => {
       calls.push(args);
-      if (args[0] === "api" && args[1]?.endsWith("/releases/tags/reading-fixture_1_main_1-r1")) {
-        return JSON.stringify(release);
+      const [kind, verb] = args;
+      if (kind === "release" && verb === "view") {
+        if (probeFails > 0) {
+          probeFails -= 1;
+          throw transient(args);
+        }
+        if (state !== null) return "";
+        throw notFound(args);
       }
-      if (fail.create && args[0] === "release" && args[1] === "create") {
-        throw new Error("gh release create failed (exit 1): boom");
+      if (kind === "api" && args[1]?.endsWith("/git/ref/tags/reading-fixture_1_main_1-r1")) {
+        if (probeFails > 0) {
+          probeFails -= 1;
+          throw transient(args);
+        }
+        if (tagExists) return "{}";
+        throw notFound(args);
       }
-      if (fail.edit && args[0] === "release" && args[1] === "edit") {
-        throw new Error("gh release edit failed (exit 1): boom");
+      if (kind === "api" && args[1]?.endsWith("/releases/tags/reading-fixture_1_main_1-r1")) {
+        if (state === null) throw notFound(args);
+        return JSON.stringify({
+          draft: state.draft,
+          prerelease: state.prerelease,
+          make_latest: state.makeLatest,
+          assets: state.assets,
+        });
       }
-      if (fail.delete && args[0] === "release" && args[1] === "delete") {
-        throw new Error("gh release delete failed (exit 1): boom");
+      if (kind === "release" && verb === "create") {
+        if (fail.create || state !== null) {
+          throw new Error(`gh ${args.join(" ")} failed (exit 1): HTTP 422: already_exists`);
+        }
+        state = releaseOf(sizes, fail.createdState);
+        return "";
+      }
+      if (kind === "release" && verb === "edit") {
+        edits += 1;
+        if ((fail.edit === "first" && edits === 1) || (fail.edit === "second" && edits === 2)) {
+          throw new Error(`gh ${args.join(" ")} failed (exit 1): boom`);
+        }
+        if (state !== null) {
+          if (editFlagsWork) {
+            if (args.includes("--draft=false")) state = { ...state, draft: false, prerelease: true };
+            if (args.includes("--prerelease=false")) state = { ...state, draft: false, prerelease: false };
+          }
+          if (fail.stuck !== "all" && args.includes("--latest=false")) {
+            state = { ...state, makeLatest: "false" };
+          }
+        }
+        return "";
+      }
+      if (kind === "release" && verb === "delete") {
+        if (fail.delete) throw new Error(`gh ${args.join(" ")} failed (exit 1): boom`);
+        state = null;
+        tagExists = false;
+        return "";
       }
       return "";
     }) as typeof runGh;
-    const succeeds = (async (args: string[]) => {
-      calls.push(args);
-      return false;
-    }) as typeof ghSucceeds;
-    return { calls, run, succeeds };
+    return { calls, run };
   }
 
   /** Stands in for the anonymous download: the same bytes, no network. */
@@ -286,11 +368,7 @@ describe("publication rules", () => {
   test("the execute path publishes, re-verifies anonymously and confirms through gh", async () => {
     const { dir, sizes, cleanup } = prepareExecution("ok");
     try {
-      const gh = fakeGh({
-        draft: false,
-        prerelease: false,
-        assets: [...sizes].map(([name, size]) => ({ name, size })),
-      });
+      const gh = fakeGh(sizes);
       const report = await publish(dir, gh);
       expect(report.publishedAt).not.toBeNull();
       expect(report.steps.at(-1)).toMatch(/confirmed/);
@@ -309,7 +387,8 @@ describe("publication rules", () => {
   test("a confirmation that finds the release still draft fails and retracts nothing", async () => {
     const { dir, sizes, cleanup } = prepareExecution("draft");
     try {
-      const gh = fakeGh({ draft: true, prerelease: false, assets: [...sizes] });
+      // The edits run but leave the release a draft, as a gh flag regression would.
+      const gh = fakeGh(sizes, { stuck: "all" });
       await expect(publish(dir, gh)).rejects.toThrow(/draft or prerelease/);
       // Once public, nothing is removed: the release stays for the operator to look at.
       expect(gh.calls.some((a) => a[0] === "release" && a[1] === "delete")).toBe(false);
@@ -322,13 +401,9 @@ describe("publication rules", () => {
     const { dir, sizes, cleanup } = prepareExecution("assets");
     try {
       const [name, size] = [...sizes][0]!;
-      const swapped = [...sizes];
-      swapped[0] = [name, size + 1];
-      const gh = fakeGh({
-        draft: false,
-        prerelease: false,
-        assets: swapped.map(([name, size]) => ({ name, size })),
-      });
+      const swapped = new Map(sizes);
+      swapped.set(name, size + 1);
+      const gh = fakeGh(swapped);
       await expect(publish(dir, gh)).rejects.toThrow(/three verified assets/);
     } finally {
       cleanup();
@@ -336,10 +411,10 @@ describe("publication rules", () => {
   });
 
   test("a failure before anything was public removes the draft release", async () => {
-    const { dir, cleanup } = prepareExecution("revert");
+    const { dir, sizes, cleanup } = prepareExecution("revert");
     try {
-      const gh = fakeGh({}, { edit: true });
-      await expect(publish(dir, gh)).rejects.toThrow(/gh release edit failed/);
+      const gh = fakeGh(sizes, { edit: "first" });
+      await expect(publish(dir, gh)).rejects.toThrow(/gh release edit .* failed/);
       expect(gh.calls.some((a) => a[0] === "release" && a[1] === "delete")).toBe(true);
     } finally {
       cleanup();
@@ -347,31 +422,84 @@ describe("publication rules", () => {
   });
 
   test("a cleanup that fails too is reported instead of hidden", async () => {
-    const { dir, cleanup } = prepareExecution("cleanup");
+    const { dir, sizes, cleanup } = prepareExecution("cleanup");
     try {
-      const gh = fakeGh({}, { edit: true, delete: true });
+      const gh = fakeGh(sizes, { edit: "first", delete: true });
       const error = await publish(dir, gh).then(() => null, (e: Error) => e);
       expect(error).not.toBeNull();
-      expect(error!.message).toMatch(/gh release edit failed/);
+      expect(error!.message).toMatch(/gh release edit .* failed/);
       expect(error!.message).toMatch(/failed too/);
-      // The draft release was created in this run, so the leftover is a fact.
+      // The fresh read proved the leftover a draft before the delete ran.
       expect(error!.message).toMatch(/the draft release .* and its tag are still in the repository/);
     } finally {
       cleanup();
     }
   });
 
-  test("a create that fails never claims a leftover release", async () => {
-    const { dir, cleanup } = prepareExecution("create");
+  test("a create that fails removes nothing and says so", async () => {
+    const { dir, sizes, cleanup } = prepareExecution("create");
     try {
-      const gh = fakeGh({}, { create: true, delete: true });
+      const gh = fakeGh(sizes, { create: true });
       const error = await publish(dir, gh).then(() => null, (e: Error) => e);
       expect(error).not.toBeNull();
-      expect(error!.message).toMatch(/gh release create failed/);
-      expect(error!.message).toMatch(/failed too/);
-      // Nothing was created before the failure, so the message may only say "may".
-      expect(error!.message).toMatch(/the release .* may still exist in the repository/);
+      expect(error!.message).toMatch(/gh release create .* failed/);
+      // This run's create never returned, so nothing of this run is deleted.
+      expect(gh.calls.some((a) => a[0] === "release" && a[1] === "delete")).toBe(false);
+      expect(error!.message).toMatch(/nothing was removed/);
+      expect(error!.message).toMatch(/no release .* exists; this run leaves nothing behind/);
       expect(error!.message).not.toMatch(/are still in the repository/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("probes that cannot be answered fail the attempt instead of publishing over a release", async () => {
+    const { dir, sizes, cleanup } = prepareExecution("probe");
+    try {
+      // Transient gh failures on every probe: the attempt must stop here
+      // rather than read the silence as "nothing exists".
+      const gh = fakeGh(sizes, { probe: 99 });
+      const error = await publish(dir, gh).then(() => null, (e: Error) => e);
+      expect(error).not.toBeNull();
+      expect(error!.message).toMatch(/cannot confirm that release reading-fixture_1_main_1-r1 is free/);
+      expect(gh.calls.filter((a) => a[0] === "release" && a[1] === "view")).toHaveLength(3);
+      expect(gh.calls.some((a) => a[0] === "release" && a[1] === "create")).toBe(false);
+      expect(gh.calls.some((a) => a[0] === "release" && a[1] === "delete")).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a release that already exists is refused and never removed", async () => {
+    const { dir, sizes, cleanup } = prepareExecution("existing");
+    try {
+      // A published release from an earlier run, and one transient probe
+      // failure before the probe recovers and answers "exists".
+      const gh = fakeGh(sizes, {
+        probe: 1,
+        preexisting: releaseOf(sizes, { draft: false, prerelease: false }),
+      });
+      const error = await publish(dir, gh).then(() => null, (e: Error) => e);
+      expect(error).not.toBeNull();
+      expect(error!.message).toMatch(/release reading-fixture_1_main_1-r1 already exists/);
+      expect(gh.calls.some((a) => a[0] === "release" && a[1] === "delete")).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a failure after the release became a prerelease removes nothing", async () => {
+    const { dir, sizes, cleanup } = prepareExecution("prerelease");
+    try {
+      // The first edit has exposed the release; the second edit fails. A
+      // prerelease is not a draft, so the cleanup must not touch it.
+      const gh = fakeGh(sizes, { edit: "second" });
+      const error = await publish(dir, gh).then(() => null, (e: Error) => e);
+      expect(error).not.toBeNull();
+      expect(error!.message).toMatch(/gh release edit .* failed/);
+      expect(error!.message).toMatch(/nothing was removed/);
+      expect(error!.message).toMatch(/the prerelease reading-fixture_1_main_1-r1 stays/);
+      expect(gh.calls.some((a) => a[0] === "release" && a[1] === "delete")).toBe(false);
     } finally {
       cleanup();
     }

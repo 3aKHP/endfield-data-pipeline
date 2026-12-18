@@ -19,12 +19,3 @@ export async function runGh(args: string[]): Promise<string> {
 export async function ghJson<T>(args: string[]): Promise<T> {
   return JSON.parse(await runGh(args)) as T;
 }
-
-/** Whether `gh` answers successfully for these arguments, without throwing. */
-export async function ghSucceeds(args: string[]): Promise<boolean> {
-  const proc = Bun.spawn(["gh", ...args], { stdout: "pipe", stderr: "pipe" });
-  const exit = await proc.exited;
-  await new Response(proc.stdout).text();
-  await new Response(proc.stderr).text();
-  return exit === 0;
-}

@@ -10,7 +10,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ghSucceeds, runGh } from "../github.js";
+import { runGh } from "../github.js";
 import { loadBaseline, type Baseline, type Published } from "./baseline.js";
 import {
   READING_ASSETS,
@@ -155,11 +155,11 @@ export interface PublishOptions {
   /** Published baseline, for callers that already hold one. Read from the repository otherwise. */
   baseline?: Baseline;
   /**
-   * Test seam for the execute path: the gh runner pair and the anonymous
+   * Test seam for the execute path: the gh runner and the anonymous
    * downloader, replaced by fakes so the publication flow can run without a
    * network. Defaults to the real ones.
    */
-  gh?: { run: typeof runGh; succeeds: typeof ghSucceeds };
+  gh?: { run: typeof runGh };
   download?: typeof downloadAnonymous;
 }
 
@@ -182,6 +182,78 @@ const LIMITS: Record<(typeof READING_ASSETS)[number], number> = {
   [READING_GZIP_NAME]: READING_GZIP_MAX_BYTES,
 };
 
+/** Attempts allowed per existence probe before the attempt fails loudly. */
+const PROBE_ATTEMPTS = 3;
+
+/** A release as the authenticated API reports it. */
+interface ReleaseState {
+  draft: boolean;
+  prerelease: boolean;
+  assets: Array<{ name: string; size: number }>;
+}
+
+/** Whether a gh answer explicitly names its target as missing. */
+function isNotFound(error: unknown): boolean {
+  return /not found/i.test(error instanceof Error ? error.message : String(error));
+}
+
+/**
+ * Read a release's flags and assets through the authenticated gh CLI. This is
+ * both the final confirmation's view and the only evidence a cleanup is
+ * allowed to act on.
+ */
+async function readRelease(gh: { run: typeof runGh }, repo: string, tag: string): Promise<ReleaseState> {
+  const payload = JSON.parse(
+    await gh.run(["api", `repos/${repo}/releases/tags/${tag}`]),
+  ) as Partial<ReleaseState>;
+  return {
+    draft: payload.draft === true,
+    prerelease: payload.prerelease === true,
+    assets: Array.isArray(payload.assets) ? payload.assets : [],
+  };
+}
+
+/**
+ * Throw unless a probe answers, within bounded attempts, that the release or
+ * tag is absent. An explicit "not found" is absence; any other failure is an
+ * unknown state: it is retried, and then fails the attempt. Absence is never
+ * inferred from an error, so nothing downstream can act as if a release that
+ * was never proven absent did not exist.
+ */
+async function assertFree(gh: { run: typeof runGh }, args: string[], subject: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await gh.run(args);
+    } catch (error) {
+      if (isNotFound(error)) return;
+      if (attempt >= PROBE_ATTEMPTS) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `cannot confirm that ${subject} is free after ${PROBE_ATTEMPTS} attempts; ` +
+            `refusing to publish over an unknown state (${reason})`,
+        );
+      }
+      continue;
+    }
+    throw new Error(`${subject} already exists; a tag is never overwritten`);
+  }
+}
+
+/** Describe what a failed publication leaves behind, from the verified state. */
+function leftoverNote(tag: string, created: boolean, state: ReleaseState | null | undefined): string {
+  if (state === undefined) {
+    return `the current state of ${tag} could not be read; ` +
+      (created ? "the draft this run created" : "a release") + " may be left in the repository";
+  }
+  if (state === null) {
+    return `no release ${tag} exists; this run leaves nothing behind`;
+  }
+  const kind = state.draft ? "draft release" : state.prerelease ? "prerelease" : "regular release";
+  return created
+    ? `the ${kind} ${tag} stays; only a release still in draft state is removed`
+    : `the ${kind} ${tag} predates this run and stays untouched`;
+}
+
 export async function publishReading(options: PublishOptions): Promise<PublishReport> {
   const manifest = await verifyPackage(options.dir);
   const versions = readingVersions(manifest);
@@ -190,7 +262,7 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
   );
   const reportPath = options.report ?? `${options.dir.replace(/\/+$/, "")}.report.json`;
   const steps: string[] = ["verified local package"];
-  const gh = options.gh ?? { run: runGh, succeeds: ghSucceeds };
+  const gh = options.gh ?? { run: runGh };
   const download = options.download ?? downloadAnonymous;
   if (options.execute) {
     // Only the formal input is publishable, and only with the report of that very build.
@@ -225,19 +297,16 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
     return { ...summary, execute: false, steps, publishedAt: null };
   }
 
-  if (await gh.succeeds(["release", "view", tag, "--repo", options.repo])) {
-    throw new Error(`release ${tag} already exists; a tag is never overwritten`);
-  }
-  if (await gh.succeeds(["api", `repos/${options.repo}/git/ref/tags/${tag}`])) {
-    throw new Error(`tag ${tag} already exists; a tag is never overwritten`);
-  }
+  await assertFree(gh, ["release", "view", tag, "--repo", options.repo], `release ${tag}`);
+  await assertFree(gh, ["api", `repos/${options.repo}/git/ref/tags/${tag}`], `tag ${tag}`);
   const assets = READING_ASSETS.map((name) => join(options.dir, name));
   const notes = renderReleaseNotes(manifest, coverage);
   const title = `Endfield Reading Snapshot ${versions.res} r${manifest.revision}`;
   const work = mkdtempSync(join(tmpdir(), "efdp-publish-"));
   // Once the release is public it stays: a later hiccup must not retract it.
   let isPublic = false;
-  // Whether `gh release create` returned; before that, nothing of this run exists.
+  // Whether `gh release create` returned. Before that, nothing of this run
+  // exists — and nothing of this run may be deleted.
   let created = false;
   try {
     const notesFile = join(work, "notes.md");
@@ -283,13 +352,7 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
     // above; this read only re-checks what that download cannot see: that the
     // public release is neither draft nor prerelease and still lists exactly
     // the verified assets, byte sizes included.
-    const release = JSON.parse(
-      await gh.run(["api", `repos/${options.repo}/releases/tags/${tag}`]),
-    ) as {
-      draft: boolean;
-      prerelease: boolean;
-      assets: Array<{ name: string; size: number }>;
-    };
+    const release = await readRelease(gh, options.repo, tag);
     const expected = READING_ASSETS.map((name) => ({
       name,
       size: statSync(join(options.dir, name)).size,
@@ -308,23 +371,37 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
     return { ...summary, execute: true, steps, publishedAt: new Date().toISOString() };
   } catch (error) {
     if (!isPublic) {
-      // Nothing was ever visible to consumers; take the half-finished release
-      // away. A cleanup that fails must be reported, not hidden: a stray
-      // draft release and its tag would otherwise sit there unowned.
       const reason = error instanceof Error ? error.message : String(error);
+      // What a fresh authenticated read says exists right now: null when
+      // nothing is there, undefined when the state cannot be read.
+      let state: ReleaseState | null | undefined;
       try {
-        await gh.run(["release", "delete", tag, "--repo", options.repo, "--yes", "--cleanup-tag"]);
-        steps.push("removed the unpublished release");
-      } catch (cleanup) {
-        const cleanupReason = cleanup instanceof Error ? cleanup.message : String(cleanup);
-        throw new Error(
-          `publication failed (${reason}); removing the unpublished release failed too ` +
-            `(${cleanupReason}); ` +
-            (created
-              ? `the draft release ${tag} and its tag are still in the repository`
-              : `the release ${tag} may still exist in the repository`),
-        );
+        state = await readRelease(gh, options.repo, tag);
+      } catch (readError) {
+        state = isNotFound(readError) ? null : undefined;
       }
+      // Deletion needs ownership evidence, not the absence of it: only a
+      // release this run created, still in the draft state it was uploaded
+      // in, may be removed. A release that already existed — its probes may
+      // have failed transiently —, one this run already exposed as a
+      // prerelease, or a state that cannot be read stays exactly where it is
+      // and is reported instead.
+      if (created && state?.draft === true && state.prerelease === false) {
+        try {
+          await gh.run(["release", "delete", tag, "--repo", options.repo, "--yes", "--cleanup-tag"]);
+          steps.push("removed the draft release this run created");
+        } catch (cleanup) {
+          const cleanupReason = cleanup instanceof Error ? cleanup.message : String(cleanup);
+          throw new Error(
+            `publication failed (${reason}); removing the draft release failed too ` +
+              `(${cleanupReason}); the draft release ${tag} and its tag are still in the repository`,
+          );
+        }
+        throw error;
+      }
+      throw new Error(
+        `publication failed (${reason}); nothing was removed: ${leftoverNote(tag, created, state)}`,
+      );
     }
     throw error;
   } finally {
