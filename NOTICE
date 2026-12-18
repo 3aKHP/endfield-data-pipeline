@@ -3,6 +3,18 @@
 - **Code**: Pipeline source code in this repository is licensed under the MIT License (see `LICENSE`).
   - Format decoders (`src/formats/vfsCatalog.ts`, `src/formats/sparkBuffer.ts`) are inspired by and adapted from [mary-ext/endfield-kitchensink](https://github.com/mary-ext/endfield-kitchensink) (0BSD License).
   - Launcher API endpoint discovery is informed by [daydreamer-json/ak-endfield-api-archive](https://github.com/daydreamer-json/ak-endfield-api-archive).
+  - The level string-pool unpacker (`src/reading/formats/pool.ts`) follows the format described by [An1X3R/Endfield-map-extractor](https://github.com/An1X3R/Endfield-map-extractor) (MIT License), `src/extractor_core/scene_string_pool.py` at a9d5d00:
+    Copyright (c) 2026 Endfield Atlas Composer contributors
+  - The bundle container layout reader (`src/reading/formats/bundle.ts`) follows [Escartem/AnimeStudio](https://github.com/Escartem/AnimeStudio) (MIT License), `VFSFile` and `VFSUtils` at 76234e9:
+    Copyright (c) 2016 Radu
+    Copyright (c) 2016-2020 Perfare
+    Copyright (c) 2022-2024 Razmoth
+    Copyright (c) 2024-2026 Escartem
+  - Both references are used under the MIT License, whose permission notice is:
+    Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+    The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 - **Game Data**: All Arknights: Endfield game data distributed via GitHub Releases is copyright © Shanghai Hypergryph Network Technology Co., Ltd. (Hypergryph) / GRYPHLINE and its affiliates. It is not open-source licensed and is provided strictly for non-commercial fan creation, research, and community tooling.
 - **No Affiliation**: This project is unofficial and is not affiliated with, authorized, or endorsed by Hypergryph or GRYPHLINE.
-- **No Embedded Secrets**: Proprietary decryption keys are never committed to this repository; operators supply them at runtime via environment variables (`EFDP_VFS_KEY`).
+- **No Embedded Secrets**: Proprietary decryption keys are never committed to this repository; operators supply them at runtime (`EFDP_VFS_KEY`, and the bundle parameter file named by `EF_BUNDLE_FILE`).
+- **Text Snapshots**: A `reading-*` release is built from the inputs of a single extraction and is never merged with earlier releases.

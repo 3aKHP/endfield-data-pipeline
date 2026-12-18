@@ -1,6 +1,6 @@
 # Endfield Data Pipeline (`efdp`)
 
-《明日方舟：终末地》CN 服游戏数据的全自动解包、校验与打包流水线，对标 [arknights-data-pipeline](https://github.com/3aKHP/arknights-data-pipeline)（`akdp`）。本仓库**自身即分发点**，产出的 `data-*` Release 直接面向 [Endfield-MCP](https://github.com/3aKHP/Endfield-MCP) 及社区工具消费。
+《明日方舟：终末地》CN 服游戏数据的全自动解包、校验与打包流水线，对标 [arknights-data-pipeline](https://github.com/3aKHP/arknights-data-pipeline)（`akdp`）。本仓库**自身即分发点**，产出的 `data-*` Release（逐表数据）与 `reading-*` Release（文本快照）直接面向 [Endfield-MCP](https://github.com/3aKHP/Endfield-MCP) 及社区工具消费。
 
 ## 设计原则
 
@@ -20,6 +20,39 @@ validate  契约文件、记录数下限、累积非回归、代表性干员与�
 package   产出 endfield-tables.zip + manifest.json（含 SHA-256、指标与指纹）
 publish   创建 draft Release → 上传资产 → 取消 draft 并标记 Latest（默认 dry-run）
 ```
+
+## 文本快照（`reading-*` Release）
+
+除逐表的 `data-*` 数据包，本仓库还发布供检索与连续阅读使用的文本快照。两者相互独立：各自的标签、并发锁和资产选择，任何一条渠道都可以单独暂停或调整。
+
+快照是一份只读 SQLite，把十四种语言的本地化正文、每条正文的来源、任务与通讯的对话图、关卡证据和干员与世界观资料封装在一起。MCP 服务校验后整体切换，运行时不需要游戏客户端或提取凭据。格式、身份推导、发现规则、信任边界和安装校验以 [`docs/reading-contract.md`](docs/reading-contract.md) 为准。
+
+- **库格式**：清单 `schema` 为 `efdp-reading/v1`，另记提取规则修订 `rules` 和库内 `user_version`。消费端只按受支持的格式和规则判断能否读库，不比较两端的软件版本。
+- **身份**：`snapshot` 只由选中的逻辑资源和提取规则决定。资源重新分块、无关图片更新都不会改变它，也不会触发重新发布。
+- **发现**：标签为 `reading-<资源版本>-r<N>`，每版从 `r1` 起。消费端按资源版本序和数值修订选取，不依赖 Latest，也不依赖发布时间；快照 Release 不标记为 Latest。
+- **修订**：同一资源版本下，选中输入没有变化时短路；发生变化时自动发布停止并输出差异，须确认后以更高的修订发布。已有标签不会被覆盖，首次发布须显式登记。
+- **范围**：快照只反映构建当次读取的输入，不与历史发布累积合并。
+
+```bash
+# 只比对上游目录与已发布的最新快照：0 无变化，10 有更新，2 同版本漂移，1 出错
+bun run efdp reading check
+
+# 核对后从 CDN 构建候选包；不会发布
+bun run efdp reading run --out work/reading
+
+# 从本机安装版构建，用于诊断；这种包不能发布
+bun run efdp reading build --mode installed --out work/installed
+
+# 比较两个快照包的内容
+bun run efdp reading diff --candidate work/reading --baseline reading-<资源版本>-r1
+
+# 预览发布；加 --execute 才真正执行
+bun run efdp reading publish --dir work/reading --execute
+```
+
+发布分三步：先建立草稿并上传三件资产，再以预发布状态匿名下载并复验，最后转为正式 Release。预发布对消费端不可见，因此校验失败的包不会被任何消费者取到。
+
+构建只接受精确的 `206` 响应，对超时、`429` 和 `5xx` 做有界退避，并限制并发、请求数、下载量和暂存空间。除 VFS 密钥外，读取对话资产容器还需要一组容器参数，通过环境变量 `EF_BUNDLE_FILE` 指向的文件提供。
 
 ## 本地使用
 
@@ -41,13 +74,16 @@ EFDP_VFS_KEY="<64-char-hex>" bun run efdp --workdir work --no-baseline run
 
 - `.github/workflows/ci.yml`：每次 push / PR 自动执行 `typecheck` 与 `bun test`。
 - `.github/workflows/data-pipeline.yml`：每 2 小时自动巡检，有新 `res_version` 时自动解包、校验并发布 Release。需配置 Repository Secret：`EFDP_VFS_KEY`。
+- `.github/workflows/reading-pipeline.yml`：文本快照。构建任务读取密钥并比对、构建候选包；不带密钥的验收任务按固定的 Endfield-MCP 提交运行消费端验收脚本；两者通过后才发布，默认只演练不发布。需配置 Repository Secret：`EFDP_VFS_KEY` 和 `EFDP_BUNDLE`（容器参数文件的内容）。
 
 ## 致谢
 
 - [mary-ext/endfield-kitchensink](https://github.com/mary-ext/endfield-kitchensink)（0BSD）— VFS 目录与 SparkBuffer 格式解析参考
 - [daydreamer-json/ak-endfield-api-archive](https://github.com/daydreamer-json/ak-endfield-api-archive) — 官方 Launcher API 与资源清单接口参考
+- [An1X3R/Endfield-map-extractor](https://github.com/An1X3R/Endfield-map-extractor)（MIT）— 关卡字符串池格式参考
+- [Escartem/AnimeStudio](https://github.com/Escartem/AnimeStudio)（MIT）— 资源容器布局参考
 
 ## 许可与版权声明
 
 - **代码**：MIT License（见 [LICENSE](LICENSE)）。
-- **数据**：本仓库 Release 分发的游戏数据版权归上海鹰角网络科技有限公司（Hypergryph）及/或其关联方所有，未获得开源授权，仅供非商业同人创作与学习交流。详见 [NOTICE](NOTICE)。
+- **数据**：本仓库 Release 分发的游戏数据（含文本快照）版权归上海鹰角网络科技有限公司（Hypergryph）及/或其关联方所有，未获得开源授权，仅供非商业同人创作与学习交流。详见 [NOTICE](NOTICE)。
