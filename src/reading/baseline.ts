@@ -168,5 +168,5 @@ export async function loadBaseline(repo: string, gh: GhRunner = ghCli): Promise<
     const order = compareResVersion(a.res, b.res) ?? 0;
     return order !== 0 ? order : a.revision - b.revision;
   });
-  return { newest: await newestPublished(repo, tags), tags, skipped };
+  return { newest: await newestPublished(repo, tags, gh), tags, skipped };
 }

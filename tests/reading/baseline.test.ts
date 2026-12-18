@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { READING_MANIFEST_NAME, type ReadingManifest } from "../../src/reading/contract.js";
 import { buildFixture } from "../../src/reading/fixture.js";
-import { newestPublished, type GhRunner } from "../../src/reading/baseline.js";
+import { loadBaseline, newestPublished, type GhRunner } from "../../src/reading/baseline.js";
 import type { runGh } from "../../src/github.js";
 
 describe("baseline", () => {
@@ -53,5 +53,30 @@ describe("baseline", () => {
   test("an asset that is not a manifest is skipped, not fatal", async () => {
     const gh = fakeGh("{}");
     expect(await newestPublished("example/none", tags, gh)).toBeNull();
+  });
+
+  test("loadBaseline reads the list and every manifest through the injected runner", async () => {
+    // Anything the runner does not expect fails loudly, so if loadBaseline
+    // dropped the seam and shelled out to the real gh for the download, this
+    // test would fail instead of silently passing.
+    const calls: string[][] = [];
+    const rows = [{ tagName: tag, isDraft: false, isPrerelease: false }];
+    const run = (async (args: string[]) => {
+      calls.push(args);
+      if (args[0] === "release" && args[1] === "list") {
+        return JSON.stringify(rows);
+      }
+      if (args[0] === "release" && args[1] === "download") {
+        const dir = args[args.indexOf("--dir") + 1]!;
+        writeFileSync(join(dir, READING_MANIFEST_NAME), JSON.stringify(manifest));
+        return "";
+      }
+      throw new Error(`unexpected gh call: ${args.join(" ")}`);
+    }) as typeof runGh;
+    const baseline = await loadBaseline("example/none", { run });
+    expect(baseline.newest?.tag).toBe(tag);
+    expect(baseline.skipped).toEqual([]);
+    expect(calls.some((a) => a[0] === "release" && a[1] === "list")).toBe(true);
+    expect(calls.some((a) => a[0] === "release" && a[1] === "download")).toBe(true);
   });
 });
