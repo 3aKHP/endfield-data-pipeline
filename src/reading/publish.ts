@@ -31,6 +31,10 @@ import { verifyPackage } from "./verify.js";
 
 export type PublicationKind = "first" | "new-version" | "revision";
 
+/** Why a package that does not name its commit can never be published. */
+const NO_COMMIT_REASON = "the package records no producer commit (built from a dirty tree); " +
+  "rebuild from a clean tree so the tag can point at the build";
+
 export type Verdict =
   | { ok: true; tag: string; kind: PublicationKind }
   | { ok: false; reason: string };
@@ -43,6 +47,8 @@ export type Verdict =
  * - The same resource version: only with a higher revision named explicitly,
  *   and never for content that is already published.
  * - An older resource version than the baseline: never.
+ * - A package that does not name the commit it was built from: never, because
+ *   the tag would land on the default branch head.
  */
 export function judgePublication(
   manifest: ReadingManifest,
@@ -50,6 +56,9 @@ export function judgePublication(
   explicitRevision: number | undefined,
   registerBaseline: boolean,
 ): Verdict {
+  if (!manifest.producer.commit) {
+    return { ok: false, reason: NO_COMMIT_REASON };
+  }
   const versions = readingVersions(manifest);
   const tag = readingTagFor(manifest);
   if (!newest) {
@@ -186,6 +195,9 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
       );
     }
   }
+  // Before anything touches the network: the tag would otherwise land on the
+  // default branch head, and the refusal must not depend on the baseline.
+  if (!manifest.producer.commit) throw new Error(NO_COMMIT_REASON);
   const baseline = options.baseline ?? (await loadBaseline(options.repo));
   const verdict = judgePublication(manifest, baseline.newest, options.revision, options.registerBaseline);
   if (!verdict.ok) throw new Error(verdict.reason);

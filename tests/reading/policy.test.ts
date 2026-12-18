@@ -80,21 +80,32 @@ describe("check decision table", () => {
 describe("publication rules", () => {
   const fixture = buildFixture();
   const first = manifestOf(fixture);
+  // Publication requires a package built from a clean tree, so every manifest
+  // that should pass the judge names the commit it was built from.
+  const committed = withIdentity(first, { producer: { ...first.producer, commit: "f".repeat(40) } });
 
   test("the first publication must be registered and be r1", () => {
     expect(judgePublication(first, null, undefined, false)).toMatchObject({ ok: false });
-    expect(judgePublication(first, null, undefined, true)).toEqual({
+    expect(judgePublication(committed, null, undefined, true)).toEqual({
       ok: true,
       tag: "reading-fixture_1_main_1-r1",
       kind: "first",
     });
-    const bumped = withIdentity(first, { revision: 2 });
+    const bumped = withIdentity(committed, { revision: 2 });
     expect(judgePublication(bumped, null, undefined, true)).toMatchObject({ ok: false });
   });
 
+  test("a package that does not name its commit is refused", () => {
+    const dirty = withIdentity(first, { producer: { ...first.producer, commit: null } });
+    const refusal = { ok: false, reason: expect.stringMatching(/no producer commit/) };
+    expect(judgePublication(dirty, null, undefined, true)).toMatchObject(refusal);
+    const newest = published("reading-fixture_1_main_1-r1", committed);
+    expect(judgePublication(dirty, newest, 2, false)).toMatchObject(refusal);
+  });
+
   test("a new resource version starts at r1 and an older one is refused", () => {
-    const newest = published("reading-fixture_1_main_1-r1", first);
-    const next = withIdentity(first, {
+    const newest = published("reading-fixture_1_main_1-r1", committed);
+    const next = withIdentity(committed, {
       versions: { ...first.versions, res: "fixture_2_main_2" },
       inputs: { ...first.inputs, selected: "b".repeat(64) },
       snapshot: "c".repeat(64),
@@ -105,17 +116,17 @@ describe("publication rules", () => {
       kind: "new-version",
     });
     expect(judgePublication(withIdentity(next, { revision: 2 }), newest, undefined, false)).toMatchObject({ ok: false });
-    const older = withIdentity(first, {
+    const older = withIdentity(committed, {
       versions: { ...first.versions, res: "fixture_0_main_0" },
     });
     expect(judgePublication(older, newest, undefined, false)).toMatchObject({ ok: false, reason: expect.stringMatching(/older/) });
   });
 
   test("the same version needs a named higher revision and new content", () => {
-    const newest = published("reading-fixture_1_main_1-r1", first);
+    const newest = published("reading-fixture_1_main_1-r1", committed);
     // Identical content is already out.
-    expect(judgePublication(first, newest, 2, false)).toMatchObject({ ok: false, reason: expect.stringMatching(/already published/) });
-    const changed = withIdentity(first, {
+    expect(judgePublication(committed, newest, 2, false)).toMatchObject({ ok: false, reason: expect.stringMatching(/already published/) });
+    const changed = withIdentity(committed, {
       revision: 2,
       inputs: { ...first.inputs, selected: "d".repeat(64) },
       snapshot: "e".repeat(64),
@@ -130,7 +141,7 @@ describe("publication rules", () => {
     });
     expect(judgePublication(withIdentity(changed, { revision: 1 }), newest, 1, false)).toMatchObject({ ok: false });
     // Changed rules on the same inputs count as new content.
-    const rules = withIdentity(first, { rules: RULES, revision: 2 });
+    const rules = withIdentity(committed, { rules: RULES, revision: 2 });
     expect(judgePublication(rules, newest, 2, false)).toMatchObject({ ok: false });
   });
 
@@ -138,6 +149,14 @@ describe("publication rules", () => {
     const dir = join(tmpdir(), `efdp-policy-${process.pid}`);
     try {
       fixture.write(dir);
+      // The fixture records no commit; a package that should be publishable
+      // names the commit it was built from.
+      const manifestPath = join(dir, "endfield.sqlite.manifest.json");
+      const written = JSON.parse(readFileSync(manifestPath, "utf8")) as ReadingManifest;
+      writeFileSync(
+        manifestPath,
+        JSON.stringify({ ...written, producer: { ...written.producer, commit: "f".repeat(40) } }, null, 2),
+      );
       await expect(
         publishReading({ dir, repo: "example/none", execute: false, registerBaseline: false, baseline: EMPTY_BASELINE }),
       ).rejects.toThrow("--register-baseline");
