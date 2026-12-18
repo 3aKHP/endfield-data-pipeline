@@ -80,7 +80,6 @@ jobs:
         env:
           EFDP_VFS_KEY: ${{ secrets.EFDP_VFS_KEY }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EFDP_COMMIT: ${{ github.sha }}
           REVISION: ${{ inputs.revision }}
         run: |
           set -euo pipefail

@@ -35,30 +35,41 @@ export function loadReadingConfig(env: Record<string, string | undefined> = proc
 }
 
 const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const COMMIT = /^[a-f0-9]{40}$/;
 
-/** Name and version of this program, and the commit it was built from when known. */
+/**
+ * Name and version of this program, and the commit it was built from when
+ * that commit reproduces the build. A tree with uncommitted changes to
+ * tracked files cannot be reproduced from its commit, so it reports `null`.
+ */
 export function producerInfo(env: Record<string, string | undefined> = process.env): ProducerInfo {
   const pkg = JSON.parse(readFileSync(join(PACKAGE_ROOT, "package.json"), "utf8")) as {
     name?: string;
     version?: string;
   };
+  // `EFDP_COMMIT` is an operator's explicit statement; otherwise the tree is asked.
+  const declared = env["EFDP_COMMIT"];
   return {
     name: pkg.name ?? "endfield-data-pipeline",
     version: pkg.version ?? "0",
-    commit: env["EFDP_COMMIT"] ?? env["GITHUB_SHA"] ?? gitCommit(),
+    commit: declared && COMMIT.test(declared) ? declared : gitCommit(),
   };
 }
 
-/** Full hash of `HEAD`, or `null` outside a repository or when git is unavailable. */
+/** Full hash of a clean `HEAD`, or `null` outside a repository, with a dirty tree or without git. */
 function gitCommit(): string | null {
-  const result = Bun.spawnSync(["git", "rev-parse", "HEAD"], {
-    cwd: PACKAGE_ROOT,
-    stdout: "pipe",
-    stderr: "ignore",
-  });
-  if (result.exitCode !== 0) return null;
-  const commit = new TextDecoder().decode(result.stdout).trim();
-  return /^[a-f0-9]{40}$/.test(commit) ? commit : null;
+  const git = (...args: string[]): string | null => {
+    const result = Bun.spawnSync(["git", ...args], {
+      cwd: PACKAGE_ROOT,
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    if (result.exitCode !== 0) return null;
+    return new TextDecoder().decode(result.stdout).trim();
+  };
+  const commit = git("rev-parse", "HEAD");
+  if (!commit || !/^[a-f0-9]{40}$/.test(commit)) return null;
+  return git("status", "--porcelain", "--untracked-files=no") === "" ? commit : null;
 }
 
 export interface Arguments {
@@ -101,9 +112,25 @@ export function requireOption(args: Arguments, name: string): string {
   return value;
 }
 
-/** Largest resident set size seen since the call, sampled twice a second. */
+/** The kernel's own high-water mark of resident memory, where it exposes one. */
+function highWaterMark(): number | undefined {
+  if (process.platform !== "linux") return undefined;
+  try {
+    const status = readFileSync("/proc/self/status", "utf8");
+    const kib = /^VmHWM:\s+(\d+) kB$/m.exec(status);
+    return kib ? Number(kib[1]) * 1024 : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Peak resident set size of the process. The build blocks the event loop for
+ * long stretches, so sampling would miss the peaks; where the kernel keeps a
+ * high-water mark that is used instead, and sampling is only a fallback.
+ */
 export class MemoryWatcher {
-  private peak = 0;
+  private sampled = 0;
   private readonly timer: ReturnType<typeof setInterval>;
 
   constructor() {
@@ -113,12 +140,12 @@ export class MemoryWatcher {
   }
 
   private sample(): void {
-    this.peak = Math.max(this.peak, process.memoryUsage.rss());
+    this.sampled = Math.max(this.sampled, process.memoryUsage.rss());
   }
 
   stop(): number {
     clearInterval(this.timer);
     this.sample();
-    return this.peak;
+    return Math.max(this.sampled, highWaterMark() ?? 0);
   }
 }

@@ -194,13 +194,19 @@ interface Progress {
   rss: Record<string, number>;
 }
 
-/** Time `run` and record its duration and the memory left behind. */
+/**
+ * Time `run` and record its duration and the memory left behind. Each stage
+ * works on different inputs, so the garbage of one is dead weight for the
+ * next: collect it before moving on to keep the whole build under one
+ * stage's working set.
+ */
 function timed<T>(progress: Progress, name: string, run: () => T): T {
   const started = performance.now();
   try {
     return run();
   } finally {
     progress.stages[name] = Math.round(performance.now() - started);
+    Bun.gc(true);
     progress.rss[name] = process.memoryUsage.rss();
   }
 }

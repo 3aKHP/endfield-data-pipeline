@@ -118,8 +118,12 @@ async function build(args: Arguments): Promise<number> {
   }
   const out = requireOption(args, "out");
   const config = loadReadingConfig();
-  if (mode !== "cdn" && !config.installedRoot) {
-    throw new Error(`${mode} mode needs EF_ROOT pointing at the installed client`);
+  const replayFrom = args.options["replay-from"];
+  if (mode === "installed" && !config.installedRoot) {
+    throw new Error("installed mode needs EF_ROOT pointing at the installed client");
+  }
+  if (mode === "replay" && !replayFrom && !config.installedRoot) {
+    throw new Error("replay mode needs --replay-from or EF_ROOT naming a VFS root to copy from");
   }
   const reportPath = args.options["report"] ?? `${out.replace(/\/+$/, "")}.report.json`;
   const memory = new MemoryWatcher();
@@ -132,7 +136,7 @@ async function build(args: Arguments): Promise<number> {
       producer: producerInfo(),
       revision: positiveInteger(args, "revision", 1),
       installedRoot: config.installedRoot,
-      replayFrom: args.options["replay-from"],
+      replayFrom,
       keepStage: args.options["keep-stage"],
     });
     const full: BuildReport & Runtime = {
