@@ -596,13 +596,39 @@ describe("publication rules", () => {
     const { dir, sizes, cleanup } = prepareExecution("prerelease");
     try {
       // The first edit has exposed the release; the second edit fails. A
-      // prerelease is not a draft, so the cleanup must not touch it.
+      // prerelease is not a draft, so the cleanup must not touch it — but it
+      // names what is left and how to clear it before a retry.
       const gh = fakeGh(sizes, { edit: "second" });
       const error = await publish(dir, gh).then(() => null, (e: Error) => e);
       expect(error).not.toBeNull();
       expect(error!.message).toMatch(/gh release edit .* failed/);
       expect(error!.message).toMatch(/nothing was removed/);
-      expect(error!.message).toMatch(/the prerelease reading-fixture_1_main_1-r1 stays/);
+      expect(error!.message).toMatch(/the prerelease reading-fixture_1_main_1-r1 this run exposed stays/);
+      expect(error!.message).toMatch(/consumers that follow the discovery rules ignore it/);
+      expect(error!.message).toContain(
+        "gh release delete reading-fixture_1_main_1-r1 --repo example/none --yes --cleanup-tag",
+      );
+      expect(gh.calls.some((a) => a[0] === "release" && a[1] === "delete")).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a rerun that finds a leftover prerelease is refused with the removal command", async () => {
+    const { dir, sizes, cleanup } = prepareExecution("stray-prerelease");
+    try {
+      // A prerelease left by an earlier failed run: refused, never deleted
+      // automatically, with the command and one sentence of caution.
+      const gh = fakeGh(sizes, { preexisting: releaseOf(sizes, { draft: false, prerelease: true }) });
+      const error = await publish(dir, gh).then(() => null, (e: Error) => e);
+      expect(error).not.toBeNull();
+      expect(error!.message).toMatch(/release reading-fixture_1_main_1-r1 already exists/);
+      expect(error!.message).toMatch(/it is a prerelease/);
+      expect(error!.message).toMatch(/consumers that follow the discovery rules ignore/);
+      expect(error!.message).toMatch(/check it is not a publication you need/);
+      expect(error!.message).toContain(
+        "gh release delete reading-fixture_1_main_1-r1 --repo example/none --yes --cleanup-tag",
+      );
       expect(gh.calls.some((a) => a[0] === "release" && a[1] === "delete")).toBe(false);
     } finally {
       cleanup();

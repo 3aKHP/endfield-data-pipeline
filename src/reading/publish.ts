@@ -303,7 +303,10 @@ function leftoverNote(
   }
   const kind = state.draft ? "draft release" : state.prerelease ? "prerelease" : "regular release";
   return created
-    ? `the ${kind} ${tag} stays; only a release still in draft state is removed`
+    ? state.prerelease
+      ? `the prerelease ${tag} this run exposed stays; consumers that follow the ` +
+          `discovery rules ignore it; remove it with "${remove}" before retrying`
+      : `the ${kind} ${tag} stays; only a release still in draft state is removed`
     : state.draft
       // Unreachable in a normal run: the probes proved the tag free right
       // before the create call, so a draft now would already be owned. Kept
@@ -362,10 +365,16 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
     `release ${tag}`,
     async () => {
       const flags = await readReleaseFlags(gh, options.repo, tag);
-      return flags.draft
-        ? "— it is a draft this run did not create, probably left by an earlier failed run; " +
-            `remove it with "${deleteCommand(tag, options.repo)}" and retry`
-        : "";
+      if (flags.draft) {
+        return "— it is a draft this run did not create, probably left by an earlier failed run; " +
+          `remove it with "${deleteCommand(tag, options.repo)}" and retry`;
+      }
+      if (flags.prerelease) {
+        return "— it is a prerelease, which consumers that follow the discovery rules ignore; " +
+          "check it is not a publication you need, then " +
+          `remove it with "${deleteCommand(tag, options.repo)}" and retry`;
+      }
+      return "";
     },
   );
   await assertFree(gh, ["api", `repos/${options.repo}/git/ref/tags/${tag}`], `tag ${tag}`);
