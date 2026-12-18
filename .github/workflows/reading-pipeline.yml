@@ -1,0 +1,205 @@
+name: Reading Pipeline
+
+# Text snapshots (efdp-reading/v1). Kept apart from the tables pipeline: its
+# own concurrency group, tag series (reading-*) and assets, so either channel
+# can change or pause without touching the other.
+#
+# Stages:
+#   build  check the upstream catalogs against the newest published snapshot
+#          and build a candidate in cdn mode when one is needed. The only job
+#          that sees secrets.
+#   gate   a job without secrets runs the consumer's acceptance script from a
+#          pinned Endfield-MCP commit against the candidate.
+#   publish  draft, anonymous verification while still a prerelease, then a
+#          regular release that is never Latest.
+#
+# Manual only for now. A schedule is added once the first publication and the
+# no-change short-circuit have been observed.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, gate and upload reports without publishing"
+        type: boolean
+        default: true
+      register_baseline:
+        description: "Allow the first publication when no reading release exists"
+        type: boolean
+        default: false
+      revision:
+        description: "Higher revision for a confirmed same-version republication"
+        type: string
+        default: ""
+      mcp_ref:
+        description: "Endfield-MCP commit, branch or tag whose acceptance script gates publication"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: efdp-reading-pipeline
+  cancel-in-progress: false
+
+env:
+  EFDP_REPO: ${{ github.repository }}
+  # Reviewed Endfield-MCP commit used when mcp_ref is left empty (scheduled runs).
+  READING_MCP_REF: ""
+
+jobs:
+  build:
+    name: Check and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      status: ${{ steps.reading.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - run: bun install --frozen-lockfile
+      - run: bun test
+
+      # The build reads the bundle parameters from a file, never from its environment.
+      - name: Place bundle parameters in a private temporary file
+        env:
+          EFDP_BUNDLE: ${{ secrets.EFDP_BUNDLE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$(mktemp -d "$RUNNER_TEMP/efdp-bundle.XXXXXXXX")"
+          printf '%s\n' "$EFDP_BUNDLE" > "$dir/bundle.env"
+          echo "EF_BUNDLE_FILE=$dir/bundle.env" >> "$GITHUB_ENV"
+
+      - name: Check upstream and build a candidate when needed
+        id: reading
+        env:
+          EFDP_VFS_KEY: ${{ secrets.EFDP_VFS_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EFDP_COMMIT: ${{ github.sha }}
+          REVISION: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          args=(--out "$RUNNER_TEMP/reading" --report "$RUNNER_TEMP/run.json")
+          if [ -n "$REVISION" ]; then args+=(--revision "$REVISION"); fi
+          status=0
+          bun run efdp reading run "${args[@]}" || status=$?
+          # 0: nothing to do, or a candidate is ready. 2: the inputs drifted
+          # inside one resource version; the candidate is for review only.
+          if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then exit "$status"; fi
+          outcome="$(bun -e 'console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).status)' "$RUNNER_TEMP/run.json")"
+          echo "status=$outcome" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Collect reports and lineage
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/reports"
+          for f in run.json reading.report.json reading.diff.json; do
+            [ -f "$RUNNER_TEMP/$f" ] && cp "$RUNNER_TEMP/$f" "$RUNNER_TEMP/reports/"
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reading-reports
+          path: ${{ runner.temp }}/reports
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Keep the candidate and its build report for the next jobs
+        if: steps.reading.outputs.status == 'built'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reading-candidate
+          # The report sits beside the package, where `publish` expects it.
+          path: |
+            ${{ runner.temp }}/reading
+            ${{ runner.temp }}/reading.report.json
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Remove the bundle parameter file
+        if: always()
+        run: |
+          if [ -n "${EF_BUNDLE_FILE:-}" ]; then
+            rm -rf "$(dirname "$EF_BUNDLE_FILE")"
+          fi
+
+  gate:
+    name: Consumer gate
+    needs: build
+    if: needs.build.outputs.status == 'built'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: 3aKHP/EndField-MCP
+          ref: ${{ inputs.mcp_ref || env.READING_MCP_REF }}
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - run: cd ts && bun install --frozen-lockfile
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: reading-candidate
+          path: ${{ runner.temp }}/candidate
+
+      # An empty ref fails the checkout above, and a missing script fails here:
+      # a gate that cannot run never passes.
+      - name: Run the consumer acceptance
+        run: |
+          set -euo pipefail
+          cd ts
+          bun run accept:reading -- "$RUNNER_TEMP/candidate/reading" | tee "$RUNNER_TEMP/acceptance.json"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reading-acceptance
+          path: ${{ runner.temp }}/acceptance.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+  publish:
+    name: Publish
+    needs: [build, gate]
+    if: needs.build.outputs.status == 'built' && needs.gate.result == 'Success' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - run: bun install --frozen-lockfile
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: reading-candidate
+          path: ${{ runner.temp }}/candidate
+
+      - name: Publish the gated candidate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTER: ${{ inputs.register_baseline }}
+          REVISION: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          args=(--dir "$RUNNER_TEMP/candidate/reading" --execute)
+          if [ "$REGISTER" = "true" ]; then args+=(--register-baseline); fi
+          if [ -n "$REVISION" ]; then args+=(--revision "$REVISION"); fi
+          bun run efdp reading publish "${args[@]}"
