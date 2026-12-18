@@ -234,7 +234,7 @@ function extract(
 ): Extracted {
   const metadata = plan.filter((p) => METADATA_FILES.some((m) => m.group === p.group));
   const [paths, manifest] = readMetadata(source, metadata);
-  let text: TextIndexStats = { scanned: 0, count: 0, failed: [] };
+  let text: TextIndexStats = { scanned: 0, count: 0, failed: [], direct: { count: 0, tables: {} } };
   timed(progress, "text", () => db.transaction(() => { text = indexText(db, reader); })());
   if (text.failed.length) {
     throw new Error(`table scan incomplete, ${text.failed.length} tables failed to decode`);

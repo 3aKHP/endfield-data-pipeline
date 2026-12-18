@@ -9,7 +9,10 @@ import { READING_LANGUAGES } from "../contract.js";
 import { at, bindable, entriesOf, rowOf, valuesOf, wordOf } from "../json.js";
 import type { BuildReader } from "../tables.js";
 import { indexMissions } from "./missions.js";
-import { originAdder, scanTableOrigins } from "./origins.js";
+import { originAdder, scanTableOrigins, type OriginScan } from "./origins.js";
+
+/** What the text stage wrote and what it had to leave out. */
+export type TextIndexStats = OriginScan;
 import { indexSns } from "./sns.js";
 
 const LIST_TABLES: ReadonlyArray<[table: string, list: string, field: string, kind: string]> = [
@@ -17,12 +20,6 @@ const LIST_TABLES: ReadonlyArray<[table: string, list: string, field: string, ki
   ["RadioTable", "radioSingleDataList", "radioText", "radio"],
   ["EnvTalkTable", "envTalkDataList", "text", "env"],
 ];
-
-export interface TextIndexStats {
-  scanned: number;
-  count: number;
-  failed: string[];
-}
 
 /**
  * Fill `words`, `origin`, `missions`, `links` and `sns`. The caller wraps the
@@ -101,5 +98,5 @@ export function indexText(db: Database, reader: BuildReader): TextIndexStats {
 
   indexSns(db, reader, add);
   indexMissions(db, reader, add);
-  return { scanned: scan.scanned, count: scan.count, failed: scan.failed };
+  return scan;
 }

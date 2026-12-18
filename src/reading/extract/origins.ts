@@ -37,7 +37,16 @@ export interface OriginScan {
   count: number;
   /** Tables that could not be decoded. Any entry here stops the build. */
   failed: string[];
+  /**
+   * Prose-like strings stored directly in rows, outside any localization
+   * object. Search reaches text through keys, so a jump here means text a
+   * reader cannot find yet. Reported, not extracted: see the contract.
+   */
+  direct: { count: number; tables: Record<string, number> };
 }
+
+/** Two adjacent CJK characters: the cheapest reliable sign of Chinese prose in a string. */
+const PROSE = /[\u3400-\u9fff]{2,}/;
 
 const PROFILE_FIELD = /^\/(profileRecord|profileVoice)\/(\d+)\/(record|voice)(Title|Desc)$/;
 
@@ -50,6 +59,7 @@ export function scanTableOrigins(reader: BuildReader, cn: Row, add: AddOrigin): 
   let scanned = 0;
   let count = 0;
   const failed: string[] = [];
+  const direct: OriginScan["direct"] = { count: 0, tables: {} };
   for (const file of reader.source.names(GROUPS.tables)) {
     const name = /^Data\/TableCfg\/(.+)\.bytes$/.exec(file)?.[1];
     if (!name || name.startsWith("I18nTextTable_") || name === "TextTable") continue;
@@ -80,10 +90,19 @@ export function scanTableOrigins(reader: BuildReader, cn: Row, add: AddOrigin): 
           count++;
           return;
         }
-        for (const [k, x] of Object.entries(v)) visit(x, `${path}/${k}`);
+        for (const [k, x] of Object.entries(v)) {
+          if (typeof x === "string") {
+            if (PROSE.test(x)) {
+              direct.count++;
+              direct.tables[name] = (direct.tables[name] ?? 0) + 1;
+            }
+            continue;
+          }
+          visit(x, `${path}/${k}`);
+        }
       };
       visit(value, "");
     }
   }
-  return { scanned, count, failed };
+  return { scanned, count, failed, direct };
 }
