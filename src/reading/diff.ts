@@ -175,17 +175,19 @@ function scopeStat(db: Database, schema: Schema, id: string): ScopeStat | null {
 /** Dialogue trees named after a mission, compared between the two sides. */
 function scopeGraphs(db: Database, id: string): SetDiff {
   const pattern = `dlg_${id}\\_%`;
-  const rows = (sql: string): string[] =>
-    (db.query(sql).all(pattern, pattern) as Array<{ id: string }>).map((r) => r.id);
+  const rows = (sql: string, params: readonly string[]): string[] =>
+    (db.query(sql).all(...params) as Array<{ id: string }>).map((r) => r.id);
   const inSide = (a: Schema, b: Schema): string =>
     `select id from ${a}.graph where id like ? escape '\\' and id not in (` +
     `select id from ${b}.graph where id like ? escape '\\') order by id`;
   return sample(
-    rows(inSide("main", "base")),
-    rows(inSide("base", "main")),
+    rows(inSide("main", "base"), [pattern, pattern]),
+    rows(inSide("base", "main"), [pattern, pattern]),
+    // The changed query names the pattern once.
     rows(
       "select x.id from base.graph x join main.graph y on y.id=x.id " +
         "where x.id like ? escape '\\' and y.data is not x.data order by x.id",
+      [pattern],
     ),
   );
 }
