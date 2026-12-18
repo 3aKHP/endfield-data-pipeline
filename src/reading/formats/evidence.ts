@@ -21,6 +21,12 @@ export interface Reference {
   pattern: ReferencePattern;
 }
 
+/** What `references()` skipped instead of recognizing. */
+export interface ReferenceSkips {
+  /** Reference positions whose level-object version word is none of the known ones. */
+  unknownLevelObjectVersion: number;
+}
+
 const SCENE_ID = /^(dlg|radio|sns|envTalk|cutscene|remotecomm|black|rp_text)_[\w.-]+$/;
 
 /** Encode a tracking position as the three little-endian floats it is stored as. */
@@ -33,7 +39,11 @@ export function coordinateKey(p: Point | null | undefined): Buffer | null {
   return bytes;
 }
 
-export function references(b: Buffer, pool: string[]): Reference[] {
+export function references(
+  b: Buffer,
+  pool: string[],
+  skipped?: ReferenceSkips,
+): Reference[] {
   const hits: Reference[] = [];
   for (let i = 1; i + 16 <= b.length; i++) {
     const v = pool[b.readUInt32LE(i)];
@@ -63,8 +73,16 @@ export function references(b: Buffer, pool: string[]): Reference[] {
     ) {
       if (a === -1 && d === -1 && (f === -16777216 || f === -16777215)) {
         pattern = "interaction";
-      } else if (a === 114 && d === 6 && f === 0x04636702) {
-        pattern = "level-object";
+      } else if (a === 114 && d === 6) {
+        // Upstream migrates the level-object encoding by bumping this version
+        // word while the marker, the fields and the pool id stay put, so the
+        // words seen so far are all accepted and any other one is counted
+        // instead of being dropped silently.
+        if (f === 0x04636702 || f === 0x0463dd02) {
+          pattern = "level-object";
+        } else if (skipped) {
+          skipped.unknownLevelObjectVersion++;
+        }
       }
     }
     if (pattern) hits.push({ id: v, pos: i, poolIndex: b.readUInt32LE(i), pattern });

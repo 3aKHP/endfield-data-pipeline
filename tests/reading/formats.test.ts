@@ -100,6 +100,26 @@ describe("scene references and tracking points", () => {
     expect(references(b, pool)[0]?.pattern).toBe("constant");
   });
 
+  test("the level-object form accepts both version words and counts others", () => {
+    const pool = ["", "dlg_demo_2"];
+    const levelObject = (word: number): Buffer => {
+      const b = Buffer.alloc(24);
+      b.writeUInt32LE(1, 8);
+      b.writeInt32LE(114, 12);
+      b.writeInt32LE(6, 16);
+      b.writeInt32LE(word, 20);
+      return b;
+    };
+    const hit = { id: "dlg_demo_2", pos: 8, poolIndex: 1, pattern: "level-object" } as const;
+    expect(references(levelObject(0x04636702), pool)).toEqual([hit]);
+    // The current game build carries a bumped version word at the same position.
+    expect(references(levelObject(0x0463dd02), pool)).toEqual([hit]);
+    // Any other word there is not a reference; it is counted, never dropped silently.
+    const skipped = { unknownLevelObjectVersion: 0 };
+    expect(references(levelObject(0x04649999), pool, skipped)).toHaveLength(0);
+    expect(skipped.unknownLevelObjectVersion).toBe(1);
+  });
+
   test("coordinates reject defaults and keep rounding error", () => {
     expect(coordinateKey({ x: 0, y: 0, z: 0 })).toBeNull();
     expect(coordinateKey({ x: NaN, y: 1, z: 1 })).toBeNull();

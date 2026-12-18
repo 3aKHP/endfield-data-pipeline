@@ -110,7 +110,13 @@ export interface BuildReport {
   extraction: {
     text: TextIndexStats;
     graphs: GraphStats;
-    levels: { count: number; evidence: number; flows: number };
+    levels: {
+      count: number;
+      evidence: number;
+      flows: number;
+      /** Reference positions whose level-object version word is not recognized. */
+      unknownLevelObjectVersion: number;
+    };
     cinema: CinemaStats;
   };
   /** Sanitized input lineage: what was read, never how it was decrypted. */
@@ -348,6 +354,7 @@ function assemble(options: BuildOptions, work: string, prepared: Prepared): Buil
           count: extracted.levels.count,
           evidence: extracted.levels.evidence.length,
           flows: Object.keys(extracted.levels.flows).length,
+          unknownLevelObjectVersion: extracted.levels.skipped.unknownLevelObjectVersion,
         },
         cinema: extracted.cinema,
       },

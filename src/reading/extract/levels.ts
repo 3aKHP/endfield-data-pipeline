@@ -7,7 +7,7 @@
  * that mention the same scene, or a tracking point that matches several
  * places, stay distinguishable instead of being resolved by guesswork.
  */
-import { coordinateKey, findPoint, references } from "../formats/evidence.js";
+import { coordinateKey, findPoint, references, type ReferenceSkips } from "../formats/evidence.js";
 import { decode, inside, trace, zone } from "../formats/flow.js";
 import { GROUPS } from "../groups.js";
 import { at, entriesOf, isObject, rowOf, valuesOf } from "../json.js";
@@ -20,6 +20,8 @@ export interface LevelsIndex {
   stats: Record<string, number>;
   /** Level and level script files examined. */
   count: number;
+  /** Reference forms skipped instead of recognized. */
+  skipped: ReferenceSkips;
 }
 
 interface Track {
@@ -117,13 +119,14 @@ export function indexLevels(reader: BuildReader): LevelsIndex {
 
   let count = 0;
   const stats: Record<string, number> = {};
+  const skipped: ReferenceSkips = { unknownLevelObjectVersion: 0 };
   const flows: Record<string, unknown> = {};
   for (const file of reader.source.names(GROUPS.json)) {
     if (!/^Data\/Json\/Level(Script)?Data\//.test(file)) continue;
     count++;
     const b = reader.source.read(GROUPS.json, file);
     // Rich-text and caption keys resolve to the ID a reader can open.
-    const refs: SceneReference[] = references(b, pool.all).map((r): SceneReference => {
+    const refs: SceneReference[] = references(b, pool.all, skipped).map((r): SceneReference => {
       const key = r.id;
       if (key.startsWith("rp_text_") && rowOf(rich, key.slice(3))) {
         return { ...r, id: key.slice(3), original: key };
@@ -198,5 +201,5 @@ export function indexLevels(reader: BuildReader): LevelsIndex {
       });
     }
   }
-  return { evidence, flows, stats, count };
+  return { evidence, flows, stats, count, skipped };
 }
