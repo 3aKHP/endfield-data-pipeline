@@ -185,6 +185,11 @@ const LIMITS: Record<(typeof READING_ASSETS)[number], number> = {
 /** Attempts allowed per existence probe before the attempt fails loudly. */
 const PROBE_ATTEMPTS = 3;
 
+/** Attempts allowed for the final confirmation read, like the probes. */
+const CONFIRM_ATTEMPTS = 3;
+/** Pause between confirmation attempts, in milliseconds. */
+const CONFIRM_PAUSE_MS = 500;
+
 /** A release as the authenticated API reports it. */
 interface ReleaseState {
   draft: boolean;
@@ -436,7 +441,23 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
     // (re-checked here because the three `--latest=false` flags are all the
     // rest of that guarantee rests on), and still lists exactly the verified
     // assets, byte sizes included.
-    const release = await readPublishedRelease(gh, options.repo, tag);
+    const release = await (async () => {
+      // Only this read is retried: it can only answer "the publication is not
+      // what it should be", which must keep failing, while a transient read
+      // error must not report a fully verified publication as failed — the
+      // rerun would refuse with "already exists" and nothing left to do.
+      let release: ReleaseState;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          release = await readPublishedRelease(gh, options.repo, tag);
+          break;
+        } catch (error) {
+          if (attempt >= CONFIRM_ATTEMPTS) throw error;
+          await new Promise((resolve) => setTimeout(resolve, CONFIRM_PAUSE_MS));
+        }
+      }
+      return release;
+    })();
     const expected = READING_ASSETS.map((name) => ({
       name,
       size: statSync(join(options.dir, name)).size,

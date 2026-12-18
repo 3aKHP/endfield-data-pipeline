@@ -456,6 +456,33 @@ describe("publication rules", () => {
     }
   });
 
+  test("the final confirmation read survives a transient failure", async () => {
+    const { dir, sizes, cleanup } = prepareExecution("confirm-retry");
+    try {
+      // One transient failure of the confirmation read must not report a
+      // correct publication as failed: the read is retried, briefly.
+      const gh = fakeGh(sizes, { confirmRead: 1 });
+      const report = await publish(dir, gh);
+      expect(report.publishedAt).not.toBeNull();
+      const reads = gh.calls.filter((a) => a[0] === "api" && a[1]?.endsWith("/releases/tags/reading-fixture_1_main_1-r1"));
+      expect(reads).toHaveLength(2); // one failure, one retry
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a confirmation read that keeps failing fails the run without retracting", async () => {
+    const { dir, sizes, cleanup } = prepareExecution("confirm-dead");
+    try {
+      const gh = fakeGh(sizes, { confirmRead: 99 });
+      await expect(publish(dir, gh)).rejects.toThrow(/gh api .* failed/);
+      // The release is public; nothing is retracted.
+      expect(gh.calls.some((a) => a[0] === "release" && a[1] === "delete")).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
   test("a failure before anything was public removes the draft release", async () => {
     const { dir, sizes, cleanup } = prepareExecution("revert");
     try {
