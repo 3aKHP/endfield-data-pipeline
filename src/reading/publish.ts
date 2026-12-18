@@ -189,6 +189,8 @@ const PROBE_ATTEMPTS = 3;
 interface ReleaseState {
   draft: boolean;
   prerelease: boolean;
+  /** The API's `make_latest`: `"true"`, `"false"` or `"legacy"`; null when absent. */
+  latest: string | null;
   assets: Array<{ name: string; size: number }>;
 }
 
@@ -205,10 +207,11 @@ function isNotFound(error: unknown): boolean {
 async function readRelease(gh: { run: typeof runGh }, repo: string, tag: string): Promise<ReleaseState> {
   const payload = JSON.parse(
     await gh.run(["api", `repos/${repo}/releases/tags/${tag}`]),
-  ) as Partial<ReleaseState>;
+  ) as Partial<Omit<ReleaseState, "latest">> & { make_latest?: unknown };
   return {
     draft: payload.draft === true,
     prerelease: payload.prerelease === true,
+    latest: typeof payload.make_latest === "string" ? payload.make_latest : null,
     assets: Array.isArray(payload.assets) ? payload.assets : [],
   };
 }
@@ -350,8 +353,10 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
     // publication — and a re-run would stop at "release already exists". The
     // bytes were already proven anonymously against the verified package
     // above; this read only re-checks what that download cannot see: that the
-    // public release is neither draft nor prerelease and still lists exactly
-    // the verified assets, byte sizes included.
+    // public release is neither draft nor prerelease, is not marked Latest
+    // (re-checked here because the three `--latest=false` flags are all the
+    // rest of that guarantee rests on), and still lists exactly the verified
+    // assets, byte sizes included.
     const release = await readRelease(gh, options.repo, tag);
     const expected = READING_ASSETS.map((name) => ({
       name,
@@ -360,6 +365,9 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
     const listed = (a: { name: string; size: number }) => `${a.name} ${a.size}`;
     if (release.draft || release.prerelease) {
       throw new Error(`release ${tag} is public but still marked draft or prerelease`);
+    }
+    if (release.latest === "true") {
+      throw new Error(`release ${tag} is marked Latest; a snapshot release is never Latest`);
     }
     if (
       JSON.stringify(release.assets.map(listed).sort()) !==

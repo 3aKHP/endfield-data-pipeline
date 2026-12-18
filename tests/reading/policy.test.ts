@@ -302,7 +302,7 @@ describe("publication rules", () => {
             if (args.includes("--draft=false")) state = { ...state, draft: false, prerelease: true };
             if (args.includes("--prerelease=false")) state = { ...state, draft: false, prerelease: false };
           }
-          if (fail.stuck !== "all" && args.includes("--latest=false")) {
+          if (fail.stuck === undefined && args.includes("--latest=false")) {
             state = { ...state, makeLatest: "false" };
           }
         }
@@ -405,6 +405,19 @@ describe("publication rules", () => {
       swapped.set(name, size + 1);
       const gh = fakeGh(swapped);
       await expect(publish(dir, gh)).rejects.toThrow(/three verified assets/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a confirmation that finds the release marked Latest fails", async () => {
+    const { dir, sizes, cleanup } = prepareExecution("latest");
+    try {
+      // A gh regression ignores every --latest=false flag: the run publishes,
+      // but the final confirmation must still refuse a Latest release.
+      const gh = fakeGh(sizes, { stuck: "latest", createdState: { makeLatest: "true" } });
+      await expect(publish(dir, gh)).rejects.toThrow(/never Latest/);
+      expect(gh.calls.some((a) => a[0] === "release" && a[1] === "delete")).toBe(false);
     } finally {
       cleanup();
     }
