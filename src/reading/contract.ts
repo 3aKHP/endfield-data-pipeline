@@ -201,7 +201,7 @@ export function rankResVersion(res: string): number[] | null {
   return tuple.every(Number.isSafeInteger) ? tuple : null;
 }
 
-/** `-1`, `0`, `1`, or `null` when either version is incomparable. */
+/** `-1`, `0` or `1` like `String.prototype.localeCompare`; `null` when either version is incomparable. */
 export function compareResVersion(a: string, b: string): number | null {
   const x = rankResVersion(a);
   const y = rankResVersion(b);

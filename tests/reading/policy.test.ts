@@ -1,0 +1,143 @@
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { RULES, type ReadingManifest } from "../../src/reading/contract.js";
+import { decide } from "../../src/reading/check.js";
+import type { Published } from "../../src/reading/baseline.js";
+import { judgePublication, renderReleaseNotes } from "../../src/reading/publish.js";
+import { buildFixture } from "../../src/reading/fixture.js";
+import { parseCoverage } from "../../src/reading/contract.js";
+
+const manifestOf = (build: ReturnType<typeof buildFixture>): ReadingManifest => build.manifest;
+
+function published(tag: string, manifest: ReadingManifest): Published {
+  const match = /^reading-(.+)-r(\d+)$/.exec(tag)!;
+  return { tag, res: match[1]!, revision: Number(match[2]), manifest };
+}
+
+function withIdentity(manifest: ReadingManifest, change: Partial<ReadingManifest>): ReadingManifest {
+  return { ...manifest, ...change };
+}
+
+describe("check decision table", () => {
+  const base = { res: "v_10", rules: RULES, selected: "a".repeat(64) };
+
+  test("without a baseline there is always an update", () => {
+    expect(decide({ baseline: null, upstream: { res: "v_1" }, selected: null, catalogsChanged: 0 })).toEqual({
+      status: "update_available",
+      reason: "no snapshot has been published yet",
+    });
+  });
+
+  test("unchanged catalogs inside the same version short-circuit", () => {
+    const result = decide({ baseline: base, upstream: { res: "v_10" }, selected: null, catalogsChanged: 0 });
+    expect(result.status).toBe("up_to_date");
+    expect(result.reason).toMatch(/catalogs did not change/);
+  });
+
+  test("a changed selection inside one version is drift", () => {
+    const result = decide({
+      baseline: base,
+      upstream: { res: "v_10" },
+      selected: "b".repeat(64),
+      catalogsChanged: 2,
+    });
+    expect(result.status).toBe("drift");
+    expect(result.reason).toMatch(/v_10/);
+  });
+
+  test("unrelated changes and changed rules inside one version", () => {
+    const same = decide({ baseline: base, upstream: { res: "v_10" }, selected: base.selected, catalogsChanged: 1 });
+    expect(same.status).toBe("up_to_date");
+    expect(same.reason).toMatch(/outside the selection/);
+    const rules = decide({
+      baseline: { ...base, rules: RULES + 1 },
+      upstream: { res: "v_10" },
+      selected: "c".repeat(64),
+      catalogsChanged: 1,
+    });
+    expect(rules.status).toBe("drift");
+    expect(rules.reason).toMatch(/extraction rules/);
+  });
+
+  test("a new version with the same text needs no publication; an older one never wins", () => {
+    expect(
+      decide({ baseline: base, upstream: { res: "v_11" }, selected: base.selected, catalogsChanged: 6 }).status,
+    ).toBe("up_to_date");
+    const newer = decide({ baseline: base, upstream: { res: "v_11" }, selected: "d".repeat(64), catalogsChanged: 6 });
+    expect(newer.status).toBe("update_available");
+    expect(decide({ baseline: base, upstream: { res: "v_9" }, selected: "e".repeat(64), catalogsChanged: 6 }).status).toBe(
+      "up_to_date",
+    );
+    expect(() =>
+      decide({ baseline: base, upstream: { res: "unknown" }, selected: null, catalogsChanged: 0 }),
+    ).toThrow(/cannot order/);
+  });
+});
+
+describe("publication rules", () => {
+  const fixture = buildFixture();
+  const first = manifestOf(fixture);
+
+  test("the first publication must be registered and be r1", () => {
+    expect(judgePublication(first, null, undefined, false)).toMatchObject({ ok: false });
+    expect(judgePublication(first, null, undefined, true)).toEqual({
+      ok: true,
+      tag: "reading-fixture_1_main_1-r1",
+      kind: "first",
+    });
+    const bumped = withIdentity(first, { revision: 2 });
+    expect(judgePublication(bumped, null, undefined, true)).toMatchObject({ ok: false });
+  });
+
+  test("a new resource version starts at r1 and an older one is refused", () => {
+    const newest = published("reading-fixture_1_main_1-r1", first);
+    const next = withIdentity(first, {
+      versions: { ...first.versions, res: "fixture_2_main_2" },
+      inputs: { ...first.inputs, selected: "b".repeat(64) },
+      snapshot: "c".repeat(64),
+    });
+    expect(judgePublication(next, newest, undefined, false)).toEqual({
+      ok: true,
+      tag: "reading-fixture_2_main_2-r1",
+      kind: "new-version",
+    });
+    expect(judgePublication(withIdentity(next, { revision: 2 }), newest, undefined, false)).toMatchObject({ ok: false });
+    const older = withIdentity(first, {
+      versions: { ...first.versions, res: "fixture_0_main_0" },
+    });
+    expect(judgePublication(older, newest, undefined, false)).toMatchObject({ ok: false, reason: expect.stringMatching(/older/) });
+  });
+
+  test("the same version needs a named higher revision and new content", () => {
+    const newest = published("reading-fixture_1_main_1-r1", first);
+    // Identical content is already out.
+    expect(judgePublication(first, newest, 2, false)).toMatchObject({ ok: false, reason: expect.stringMatching(/already published/) });
+    const changed = withIdentity(first, {
+      revision: 2,
+      inputs: { ...first.inputs, selected: "d".repeat(64) },
+      snapshot: "e".repeat(64),
+    });
+    // The revision has to be named by the operator.
+    expect(judgePublication(changed, newest, undefined, false)).toMatchObject({ ok: false, reason: expect.stringMatching(/--revision/) });
+    expect(judgePublication(changed, newest, 3, false)).toMatchObject({ ok: false });
+    expect(judgePublication(changed, newest, 2, false)).toEqual({
+      ok: true,
+      tag: "reading-fixture_1_main_1-r2",
+      kind: "revision",
+    });
+    expect(judgePublication(withIdentity(changed, { revision: 1 }), newest, 1, false)).toMatchObject({ ok: false });
+    // Changed rules on the same inputs count as new content.
+    const rules = withIdentity(first, { rules: RULES, revision: 2 });
+    expect(judgePublication(rules, newest, 2, false)).toMatchObject({ ok: false });
+  });
+
+  test("release notes name the versions, the identity and the digests", () => {
+    const coverage = parseCoverage(JSON.parse(fixture.coverage));
+    const notes = renderReleaseNotes(first, coverage);
+    expect(notes).toContain("r1");
+    expect(notes).toContain(first.snapshot);
+    expect(notes).toContain(first.gzip.sha256);
+    expect(notes).toContain("不标记为 Latest");
+    expect(notes).not.toContain(join("home", "asus"));
+  });
+});

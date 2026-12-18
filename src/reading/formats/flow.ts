@@ -190,8 +190,11 @@ export function inside(z: Zone, point: Buffer | null): boolean {
   return v.every((x, i) => z.size[i]! > 0 && Math.abs(x) <= z.size[i]! / 2);
 }
 
+/** The links of an action that reachability depends on. */
+export type Links = Pick<ActionNode, "id" | "next" | "branches">;
+
 /** Every action reachable from `first` by following next and branch links. */
-export function trace(nodes: ActionNode[], first: number): Set<number> {
+export function trace(nodes: ReadonlyArray<Links>, first: number): Set<number> {
   const map = new Map(nodes.map((n) => [n.id, n]));
   const pending = [first];
   const seen = new Set<number>();

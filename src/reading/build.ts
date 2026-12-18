@@ -11,7 +11,6 @@ import { basename, dirname, join, resolve } from "node:path";
 import type { Database } from "bun:sqlite";
 import { StrictFetcher } from "../cdn/strictRange.js";
 import type { PayloadReader } from "./formats/bundle.js";
-import { DIALOG_ASSET, locate } from "./formats/locator.js";
 import {
   READING_DATABASE_NAME,
   READING_LANGUAGES,
@@ -41,23 +40,10 @@ import { indexText, type TextIndexStats } from "./extract/texts.js";
 import { requireFreeSpace, restrictMode } from "./fs.js";
 import { GROUP_ORDER } from "./groups.js";
 import { packageDatabase, type ProducerInfo } from "./package.js";
-import {
-  bundleSelection,
-  entryKey,
-  fixedSelection,
-  metadataSelection,
-  ofGroup,
-  METADATA_FILES,
-  plannedEntries,
-  type Planned,
-} from "./select.js";
+import { METADATA_FILES, entryKey, plannedEntries, type Planned } from "./select.js";
+import { completePlan, readMetadata } from "./plan.js";
 import { VfsDirectorySource } from "./source.js";
-import {
-  GuardedStager,
-  LocalStager,
-  type StageMetrics,
-  type Stager,
-} from "./stage.js";
+import { GuardedStager, LocalStager, type StageMetrics } from "./stage.js";
 import { BuildReader } from "./tables.js";
 import { verifyPackage } from "./verify.js";
 
@@ -111,7 +97,10 @@ export interface BuildReport {
   levels: Record<string, number>;
   stage: StageMetrics | null;
   fetch: { requests: number; retries: number; bytes: number } | null;
+  /** Milliseconds per stage. */
   stages: Record<string, number>;
+  /** Resident set size in bytes after each stage, for capacity planning. */
+  rssAfter: Record<string, number>;
   extraction: {
     text: TextIndexStats;
     graphs: GraphStats;
@@ -133,53 +122,6 @@ interface Prepared {
   stage: StageMetrics | null;
   fetch: { requests: number; retries: number; bytes: number } | null;
   startedAt: string;
-}
-
-/**
- * Stage what the catalogs alone select, read the two path maps through the
- * source, then stage the bundles they point at. With `stager` null the plan
- * is only computed, which is how `installed` and the catalog check use it.
- */
-async function completePlan(
-  source: VfsDirectorySource,
-  stager: Stager | null,
-): Promise<Planned[]> {
-  const catalogs = new Map(GROUP_ORDER.map((group) => [group, source.catalog(group)] as const));
-  const fixed = fixedSelection(catalogs);
-  const metadata = metadataSelection(catalogs);
-  if (stager) {
-    for (const group of new Set(fixed.map((p) => p.group))) {
-      await stager.stage(group, ofGroup(fixed, group));
-    }
-    for (const { group } of metadata) {
-      await stager.stage(group, ofGroup(metadata, group));
-    }
-  }
-  // Dialogue trees and playable tracks: everything the build reads from bundles.
-  const [paths, manifest] = readMetadata(source, metadata);
-  const location = locate(paths, manifest, DIALOG_ASSET);
-  if (location.found.size !== location.wanted) {
-    throw new Error(
-      `asset mapping is incomplete: ${location.wanted} dialogue assets, ${location.found.size} located`,
-    );
-  }
-  const bundles = bundleSelection(catalogs, location.found);
-  if (stager) {
-    for (const group of new Set(bundles.map((p) => p.group))) {
-      await stager.stage(group, ofGroup(bundles, group));
-    }
-  }
-  return [...fixed, ...metadata, ...bundles];
-}
-
-function readMetadata(source: VfsDirectorySource, metadata: readonly Planned[]): [Buffer, Buffer] {
-  const first = metadata[0];
-  const second = metadata[1];
-  if (!first || !second) throw new Error("the two path maps must both be planned");
-  return [
-    source.read(first.group, first.entry.name),
-    source.read(second.group, second.entry.name),
-  ];
 }
 
 /**
@@ -245,13 +187,21 @@ async function prepare(
   };
 }
 
-/** Time `run` and store its duration in milliseconds. */
-function timed<T>(timings: Record<string, number>, name: string, run: () => T): T {
+interface Progress {
+  /** Milliseconds per stage. */
+  stages: Record<string, number>;
+  /** Resident set size in bytes after each stage. */
+  rss: Record<string, number>;
+}
+
+/** Time `run` and record its duration and the memory left behind. */
+function timed<T>(progress: Progress, name: string, run: () => T): T {
   const started = performance.now();
   try {
     return run();
   } finally {
-    timings[name] = Math.round(performance.now() - started);
+    progress.stages[name] = Math.round(performance.now() - started);
+    progress.rss[name] = process.memoryUsage.rss();
   }
 }
 
@@ -268,12 +218,12 @@ function extract(
   reader: BuildReader,
   source: VfsDirectorySource,
   plan: readonly Planned[],
-  timings: Record<string, number>,
+  progress: Progress,
 ): Extracted {
   const metadata = plan.filter((p) => METADATA_FILES.some((m) => m.group === p.group));
   const [paths, manifest] = readMetadata(source, metadata);
   let text: TextIndexStats = { scanned: 0, count: 0, failed: [] };
-  timed(timings, "text", () => db.transaction(() => { text = indexText(db, reader); })());
+  timed(progress, "text", () => db.transaction(() => { text = indexText(db, reader); })());
   if (text.failed.length) {
     throw new Error(`table scan incomplete, ${text.failed.length} tables failed to decode`);
   }
@@ -282,11 +232,11 @@ function extract(
   let graphs!: GraphStats;
   let levels!: LevelsIndex;
   let cinema!: CinemaStats;
-  timed(timings, "graphs", () =>
+  timed(progress, "graphs", () =>
     db.transaction(() => { graphs = indexGraphs(db, reader, paths, manifest); })(),
   );
-  timed(timings, "levels", () => { levels = indexLevels(reader); });
-  timed(timings, "cinema", () =>
+  timed(progress, "levels", () => { levels = indexLevels(reader); });
+  timed(progress, "cinema", () =>
     db.transaction(() => { cinema = indexCinema(db, reader, paths, manifest); })(),
   );
   return { text, graphs, levels, cinema };
@@ -299,13 +249,13 @@ interface Built {
 
 /** Extract, stamp, validate and package into the private work directory. */
 function assemble(options: BuildOptions, work: string, prepared: Prepared): Built {
-  const timings: Record<string, number> = {};
+  const progress: Progress = { stages: {}, rss: {} };
   const databasePath = join(work, READING_DATABASE_NAME);
   const db = createReadingDatabase(databasePath);
   restrictMode(databasePath);
   try {
     const reader = new BuildReader(prepared.source, options.payload);
-    const extracted = extract(db, reader, prepared.source, prepared.plan, timings);
+    const extracted = extract(db, reader, prepared.source, prepared.plan, progress);
 
     // Proof that the fingerprint stands for everything actually consumed.
     const read = prepared.source.selection();
@@ -330,7 +280,7 @@ function assemble(options: BuildOptions, work: string, prepared: Prepared): Buil
       evidence: extracted.levels.evidence,
       flows: extracted.levels.flows,
     });
-    timed(timings, "resources", () =>
+    timed(progress, "resources", () =>
       db.transaction(() => {
         db.prepare(READING_INSERT.resource).run("levels", levels);
         indexResources(db, reader);
@@ -351,7 +301,7 @@ function assemble(options: BuildOptions, work: string, prepared: Prepared): Buil
       coverageDocument({ ...identity, snapshot }, extracted.levels.stats, db),
     );
     db.close();
-    const manifest = timed(timings, "package", () =>
+    const manifest = timed(progress, "package", () =>
       packageDatabase(work, coverage, {
         identity: { ...identity, snapshot },
         versions: prepared.versions,
@@ -377,7 +327,8 @@ function assemble(options: BuildOptions, work: string, prepared: Prepared): Buil
       levels: extracted.levels.stats,
       stage: prepared.stage,
       fetch: prepared.fetch,
-      stages: timings,
+      stages: progress.stages,
+      rssAfter: progress.rss,
       extraction: {
         text: extracted.text,
         graphs: extracted.graphs,
