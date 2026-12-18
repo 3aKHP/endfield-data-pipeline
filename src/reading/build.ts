@@ -72,6 +72,12 @@ export interface BuildOptions {
   installedRoot?: string;
   /** Where `replay` copies ranges from. Defaults to `installedRoot`. */
   replayFrom?: string;
+  /**
+   * Directory to stage the input into. Defaults to a private directory that
+   * disappears with a failed build; a caller-provided one survives failures
+   * so the next run resumes from what is already staged.
+   */
+  stageDir?: string;
   /** Keep the staged input in this new directory instead of deleting it. */
   keepStage?: string;
   limits?: Partial<BuildLimits>;
@@ -150,7 +156,7 @@ async function prepare(
       startedAt,
     };
   }
-  mkdirSync(stageRoot, { mode: 0o700 });
+  mkdirSync(stageRoot, { recursive: true, mode: 0o700 });
   if (options.mode === "replay") {
     const from = options.replayFrom ?? options.installedRoot;
     if (!from) throw new Error("replay mode needs a directory to copy ranges from");
@@ -369,18 +375,23 @@ export async function buildReading(options: BuildOptions): Promise<BuildReport> 
   mkdirSync(dirname(out), { recursive: true });
   requireFreeSpace(dirname(out), BUILD_HEADROOM, "the database, its archive and verification");
   const work = mkdtempSync(join(dirname(out), `.${basename(out)}.tmp-`));
-  const stageRoot = join(work, "input");
+  const stageRoot = options.stageDir ?? join(work, "input");
   try {
     const { report, manifest } = assemble(options, work, await prepare(options, stageRoot, startedAt));
-    // The release directory holds the three assets and nothing else.
     rmSync(join(work, READING_DATABASE_NAME));
-    if (options.keepStage) {
-      const keep = resolve(options.keepStage);
-      if (existsSync(keep)) throw new Error(`stage destination already exists: ${keep}`);
-      mkdirSync(dirname(keep), { recursive: true });
-      renameSync(stageRoot, keep);
+    // The staged input goes unless it was asked for; a kept stage is the
+    // offline replay input of exactly this build.
+    const keep = options.keepStage ? resolve(options.keepStage) : undefined;
+    if (keep && keep === resolve(stageRoot)) {
+      // Kept in place.
+    } else {
+      if (keep) {
+        if (existsSync(keep)) throw new Error(`stage destination already exists: ${keep}`);
+        mkdirSync(dirname(keep), { recursive: true });
+        renameSync(stageRoot, keep);
+      }
+      rmSync(stageRoot, { recursive: true, force: true });
     }
-    rmSync(stageRoot, { recursive: true, force: true });
     const verified = await verifyPackage(work);
     if (verified.snapshot !== manifest.snapshot) {
       throw new Error("verification returned another snapshot");

@@ -37,13 +37,15 @@ Commands:
              --out <dir>                   new directory for the three assets
              --revision <N>               publication revision to record (default 1)
              --replay-from <dir>           replay only: copy ranges from this VFS root
-             --keep-stage <dir>            keep the staged input in this new directory
+             --stage <dir>                 staging directory (default <out>.stage; a failed
+                                          run leaves it, the next one resumes from it)
+             --keep-stage <dir>            keep the staged input here instead of deleting it
              --report <file>               build report (default <out>.report.json)
   check    Compare the upstream inputs with the newest published snapshot
              [--repo <owner/name>]  [--report <file>]
   run      check, then build in cdn mode when an update is available or the inputs
           drifted; never publishes. A drift also writes <out>.diff.json and exits 2
-             --out <dir>  [--revision <N>]  [--keep-stage <dir>]
+             --out <dir>  [--revision <N>]  [--stage <dir>]  [--keep-stage <dir>]
              [--repo <owner/name>]  [--report <file>]
   diff     Compare two snapshot packages by content
              --candidate <dir>  --baseline <dir|tag>  [--scopes id,id]  [--report <file>]
@@ -125,7 +127,6 @@ async function build(args: Arguments): Promise<number> {
   if (mode === "replay" && !replayFrom && !config.installedRoot) {
     throw new Error("replay mode needs --replay-from or EF_ROOT naming a VFS root to copy from");
   }
-  const reportPath = args.options["report"] ?? `${out.replace(/\/+$/, "")}.report.json`;
   const memory = new MemoryWatcher();
   try {
     const report = await buildReading({
@@ -137,8 +138,10 @@ async function build(args: Arguments): Promise<number> {
       revision: positiveInteger(args, "revision", 1),
       installedRoot: config.installedRoot,
       replayFrom,
+      stageDir: stageDirectory(args, out),
       keepStage: args.options["keep-stage"],
     });
+    const reportPath = args.options["report"] ?? `${out.replace(/\/+$/, "")}.report.json`;
     const full: BuildReport & Runtime = {
       ...report,
       runtime: { bun: Bun.version, peakRss: memory.stop() },
@@ -187,13 +190,23 @@ async function check(args: Arguments): Promise<number> {
   }
 }
 
+/**
+ * Where a staged input lives. Next to the output by default, so that it
+ * survives a failed run and the next one resumes instead of starting over.
+ */
+function stageDirectory(args: Arguments, out: string): string {
+  return args.options["stage"] ?? `${out.replace(/\/+$/, "")}.stage`;
+}
+
 async function run(args: Arguments): Promise<number> {
   const config = loadReadingConfig();
   const memory = new MemoryWatcher();
   const out = args.options["out"];
   const repo = resolveRepo(args, config);
+  const stageDir = out ? stageDirectory(args, out) : undefined;
   try {
-    const checked = await checkReading(config, { repo });
+    // The check stages the catalogs and path maps where the build will resume from them.
+    const checked = await checkReading(config, { repo, stageDir });
     let built: BuildReport | null = null;
     let drift: DiffReport | null = null;
     // A drift is built too, so the difference can be reported; it is never published from here.
@@ -206,6 +219,7 @@ async function run(args: Arguments): Promise<number> {
         payload: config.payload,
         producer: producerInfo(),
         revision: positiveInteger(args, "revision", 1),
+        stageDir,
         keepStage: args.options["keep-stage"],
       });
       // Publish reads the build report from this path unless told otherwise.
