@@ -237,6 +237,8 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
   const work = mkdtempSync(join(tmpdir(), "efdp-publish-"));
   // Once the release is public it stays: a later hiccup must not retract it.
   let isPublic = false;
+  // Whether `gh release create` returned; before that, nothing of this run exists.
+  let created = false;
   try {
     const notesFile = join(work, "notes.md");
     writeFileSync(notesFile, notes, { mode: 0o600 });
@@ -245,6 +247,7 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
       "release", "create", tag, ...assets, "--repo", options.repo, "--title", title,
       "--notes-file", notesFile, "--draft", "--latest=false", ...target,
     ]);
+    created = true;
     steps.push("draft release with the three assets");
     await gh.run(["release", "edit", tag, "--repo", options.repo, "--draft=false", "--prerelease", "--latest=false"]);
     steps.push("exposed as a prerelease, which consumers ignore");
@@ -316,7 +319,10 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
         const cleanupReason = cleanup instanceof Error ? cleanup.message : String(cleanup);
         throw new Error(
           `publication failed (${reason}); removing the unpublished release failed too ` +
-            `(${cleanupReason}), so the draft release ${tag} and its tag are still in the repository`,
+            `(${cleanupReason}); ` +
+            (created
+              ? `the draft release ${tag} and its tag are still in the repository`
+              : `the release ${tag} may still exist in the repository`),
         );
       }
     }

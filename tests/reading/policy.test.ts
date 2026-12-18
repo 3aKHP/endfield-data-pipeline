@@ -205,12 +205,18 @@ describe("publication rules", () => {
   type GhPair = NonNullable<Parameters<typeof publishReading>[0]["gh"]>;
 
   /** A gh pair that records every call and answers release reads from `release`. */
-  function fakeGh(release: unknown, fail: { edit?: boolean; delete?: boolean } = {}): GhPair & { calls: string[][] } {
+  function fakeGh(
+    release: unknown,
+    fail: { create?: boolean; edit?: boolean; delete?: boolean } = {},
+  ): GhPair & { calls: string[][] } {
     const calls: string[][] = [];
     const run = (async (args: string[]) => {
       calls.push(args);
       if (args[0] === "api" && args[1]?.endsWith("/releases/tags/reading-fixture_1_main_1-r1")) {
         return JSON.stringify(release);
+      }
+      if (fail.create && args[0] === "release" && args[1] === "create") {
+        throw new Error("gh release create failed (exit 1): boom");
       }
       if (fail.edit && args[0] === "release" && args[1] === "edit") {
         throw new Error("gh release edit failed (exit 1): boom");
@@ -344,7 +350,24 @@ describe("publication rules", () => {
       expect(error).not.toBeNull();
       expect(error!.message).toMatch(/gh release edit failed/);
       expect(error!.message).toMatch(/failed too/);
-      expect(error!.message).toMatch(/still in the repository/);
+      // The draft release was created in this run, so the leftover is a fact.
+      expect(error!.message).toMatch(/the draft release .* and its tag are still in the repository/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a create that fails never claims a leftover release", async () => {
+    const { dir, cleanup } = prepareExecution("create");
+    try {
+      const gh = fakeGh({}, { create: true, delete: true });
+      const error = await publish(dir, gh).then(() => null, (e: Error) => e);
+      expect(error).not.toBeNull();
+      expect(error!.message).toMatch(/gh release create failed/);
+      expect(error!.message).toMatch(/failed too/);
+      // Nothing was created before the failure, so the message may only say "may".
+      expect(error!.message).toMatch(/the release .* may still exist in the repository/);
+      expect(error!.message).not.toMatch(/are still in the repository/);
     } finally {
       cleanup();
     }
