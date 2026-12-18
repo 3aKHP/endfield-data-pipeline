@@ -2,7 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { copyFileSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { READING_ASSETS, RULES, type ReadingManifest } from "../../src/reading/contract.js";
+import {
+  READING_ASSETS,
+  RULES,
+  deriveSnapshot,
+  type ReadingManifest,
+} from "../../src/reading/contract.js";
 import { decide } from "../../src/reading/check.js";
 import type { Published } from "../../src/reading/baseline.js";
 import { judgePublication, publishReading, renderReleaseNotes } from "../../src/reading/publish.js";
@@ -146,8 +151,16 @@ describe("publication rules", () => {
     // a named revision, publishable as a higher revision with one. The pair a
     // real run exercises is a published rules-1 baseline against a rules-2
     // candidate; RULES + 1 is not a supported value and could never reach the
-    // judge past the manifest parse gate.
-    const rulesOne = published("reading-fixture_1_main_1-r1", withIdentity(committed, { rules: 1 }));
+    // judge past the manifest parse gate. The rules-1 baseline is
+    // judge-shaped only, but its snapshot is re-derived the way every real
+    // manifest derives it, so the baseline stays one that could exist.
+    const rulesOne = published(
+      "reading-fixture_1_main_1-r1",
+      withIdentity(committed, {
+        rules: 1,
+        snapshot: deriveSnapshot({ rules: 1, region: first.region, selected: first.inputs.selected }),
+      }),
+    );
     const rules = withIdentity(committed, { revision: 2 });
     expect(judgePublication(rules, rulesOne, undefined, false)).toMatchObject({
       ok: false,
