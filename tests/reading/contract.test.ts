@@ -16,6 +16,7 @@ import {
   READING_SCHEMA,
   RULES,
   deriveSnapshot,
+  parseCoverage,
   parseReadingTag,
   readingTag,
   selectedFingerprint,
@@ -156,6 +157,14 @@ describe("reading contract: producer output", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("coverage levels must be non-negative integers", () => {
+    const coverage = JSON.parse(readFileSync(join(FIXTURE, NAMES[1]), "utf8")) as Record<string, unknown>;
+    expect(parseCoverage({ ...coverage, levels: {} }).levels).toEqual({});
+    expect(() => parseCoverage({ ...coverage, levels: { n: -1 } })).toThrow(/levels\.n/);
+    expect(() => parseCoverage({ ...coverage, levels: { n: 1.5 } })).toThrow(/levels\.n/);
+    expect(() => parseCoverage({ ...coverage, levels: { n: "2" } })).toThrow(/levels\.n/);
   });
 });
 

@@ -7,7 +7,7 @@
  */
 import type { VfsCatalog, VfsFileEntry } from "../formats/vfsCatalog.js";
 import type { SelectedEntry } from "./contract.js";
-import { GROUPS, STAGED_GROUPS } from "./groups.js";
+import { GROUPS } from "./groups.js";
 
 /**
  * JsonData inputs: missions, levels and scripts, the string pool and the four
@@ -81,11 +81,6 @@ export function bundleSelection(catalogs: Catalogs, found: ReadonlyMap<string, s
 /** The planned inputs of one group, as a stager needs them. */
 export function ofGroup(selection: readonly Planned[], group: string): VfsFileEntry[] {
   return selection.filter((p) => p.group === group).map((p) => p.entry);
-}
-
-/** Groups that are staged range by range. */
-export function isStagedGroup(group: string): boolean {
-  return (STAGED_GROUPS as readonly string[]).includes(group);
 }
 
 /** The fingerprint view of a plan. */

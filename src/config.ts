@@ -1,6 +1,13 @@
 import { join, resolve } from "node:path";
 
 export const PIPELINE_NAME = "efdp";
+/**
+ * Producer version recorded in the tables channel's `manifest.json`
+ * (`pipeline.version`), intentionally independent of package.json: it moves
+ * only with a deliberate tables-channel manifest change, so bumping the
+ * package for the reading snapshots does not rewrite every future tables
+ * manifest.
+ */
 export const PIPELINE_VERSION = "0.2.0";
 export const MANIFEST_SCHEMA_VERSION = 2;
 export const FINGERPRINT_ALGORITHM = "efdp-vfs-index-fingerprint/v1";

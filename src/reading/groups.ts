@@ -29,9 +29,6 @@ export const GROUP_ORDER: readonly Group[] = [
   GROUPS.initialBundles,
 ];
 
-/** The four groups whose data is staged range by range. */
-export const STAGED_GROUPS: readonly Group[] = GROUP_ORDER.slice(0, 4);
-
 export const BUNDLE_PREFIX = "Data/Bundles/Windows/";
 
 export function catalogPath(root: string, group: string): string {

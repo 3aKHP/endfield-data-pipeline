@@ -395,6 +395,11 @@ export function parseCoverage(input: unknown): ReadingCoverage {
   if (!isRecord(levels)) {
     throw new ReadingContractError("coverage levels must be an object");
   }
+  for (const [key, value] of Object.entries(levels)) {
+    if (!Number.isSafeInteger(value) || (value as number) < 0) {
+      throw new ReadingContractError(`coverage levels.${key} must be a non-negative integer`);
+    }
+  }
   return {
     schema: READING_SCHEMA,
     snapshot: digest(input, "snapshot"),
