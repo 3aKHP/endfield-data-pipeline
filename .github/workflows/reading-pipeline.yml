@@ -9,12 +9,14 @@ name: Reading Pipeline
 #          and build a candidate in cdn mode when one is needed. The only job
 #          that sees secrets.
 #   gate   a job without secrets runs the consumer's acceptance script from a
-#          pinned Endfield-MCP commit against the candidate.
+#          pinned Endfield-MCP commit (a full 40-hex SHA, enforced) against
+#          the candidate.
 #   publish  draft, anonymous verification while still a prerelease, then a
 #          regular release that is never Latest.
 #
 # Manual only for now. A schedule is added once the first publication and the
-# no-change short-circuit have been observed.
+# no-change short-circuit have been observed — and not before READING_MCP_REF
+# below has been set to a reviewed Endfield-MCP commit.
 on:
   workflow_dispatch:
     inputs:
@@ -31,7 +33,7 @@ on:
         type: string
         default: ""
       mcp_ref:
-        description: "Endfield-MCP commit, branch or tag whose acceptance script gates publication"
+        description: "Reviewed Endfield-MCP commit (full 40-hex SHA) whose acceptance script gates publication"
         type: string
         default: ""
 
@@ -44,7 +46,11 @@ concurrency:
 
 env:
   EFDP_REPO: ${{ github.repository }}
-  # Reviewed Endfield-MCP commit used when mcp_ref is left empty (scheduled runs).
+  # Reviewed Endfield-MCP commit (a full 40-hex SHA) used when mcp_ref is left
+  # empty, i.e. by scheduled runs. Left empty until a reviewed consumer commit
+  # exists; a schedule must not be added before it is set. The gate validates
+  # the ref and refuses anything that is not a full commit SHA, so an empty or
+  # branch-like value can never check out a moving target.
   READING_MCP_REF: ""
 
 jobs:
@@ -55,6 +61,24 @@ jobs:
     outputs:
       status: ${{ steps.reading.outputs.status }}
     steps:
+      # Fail fast on an unpinned gate ref instead of after the build: a manual
+      # run must name a reviewed Endfield-MCP commit, and a scheduled run may
+      # not start before READING_MCP_REF has been set to one.
+      - name: Check the Endfield-MCP gate ref
+        env:
+          MCP_REF: ${{ inputs.mcp_ref }}
+        run: |
+          set -euo pipefail
+          ref="${MCP_REF:-${READING_MCP_REF:-}}"
+          if [ -z "$ref" ]; then
+            echo "::error::No Endfield-MCP gate ref. Manual runs must pass mcp_ref as a reviewed full 40-hex commit SHA; scheduled runs require READING_MCP_REF in this workflow to be set to one."
+            exit 1
+          fi
+          if ! printf '%s' "$ref" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::The Endfield-MCP gate ref must be a full 40-hex commit SHA, got: $ref"
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
 
       - uses: oven-sh/setup-bun@v2
@@ -136,10 +160,31 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # The gate only ever checks out a pinned commit: actions/checkout treats
+      # an empty ref as "the default branch", so a branch name or an empty
+      # value would silently select a moving target. Same check as the build
+      # job; the validated SHA is what gets checked out below.
+      - name: Check the Endfield-MCP gate ref
+        id: gate_ref
+        env:
+          MCP_REF: ${{ inputs.mcp_ref }}
+        run: |
+          set -euo pipefail
+          ref="${MCP_REF:-${READING_MCP_REF:-}}"
+          if [ -z "$ref" ]; then
+            echo "::error::No Endfield-MCP gate ref. Manual runs must pass mcp_ref as a reviewed full 40-hex commit SHA; scheduled runs require READING_MCP_REF in this workflow to be set to one."
+            exit 1
+          fi
+          if ! printf '%s' "$ref" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::The Endfield-MCP gate ref must be a full 40-hex commit SHA, got: $ref"
+            exit 1
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
         with:
           repository: 3aKHP/EndField-MCP
-          ref: ${{ inputs.mcp_ref || env.READING_MCP_REF }}
+          ref: ${{ steps.gate_ref.outputs.ref }}
           persist-credentials: false
 
       - uses: oven-sh/setup-bun@v2
@@ -153,7 +198,7 @@ jobs:
           name: reading-candidate
           path: ${{ runner.temp }}/candidate
 
-      # An empty ref fails the checkout above, and a missing script fails here:
+      # The ref above is pinned and validated, and a missing script fails here:
       # a gate that cannot run never passes.
       - name: Run the consumer acceptance
         run: |
@@ -172,13 +217,17 @@ jobs:
   publish:
     name: Publish
     needs: [build, gate]
-    if: needs.build.outputs.status == 'built' && needs.gate.result == 'Success' && !inputs.dry_run
+    if: needs.build.outputs.status == 'built' && needs.gate.result == 'success' && !inputs.dry_run
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The publish step talks to GitHub only through the gh CLI, whose
+          # token comes from the environment below.
+          persist-credentials: false
 
       - uses: oven-sh/setup-bun@v2
         with:

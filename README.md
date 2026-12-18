@@ -74,7 +74,7 @@ EFDP_VFS_KEY="<64-char-hex>" bun run efdp --workdir work --no-baseline run
 
 - `.github/workflows/ci.yml`：每次 push / PR 自动执行 `typecheck` 与 `bun test`。
 - `.github/workflows/data-pipeline.yml`：每 2 小时自动巡检，有新 `res_version` 时自动解包、校验并发布 Release。需配置 Repository Secret：`EFDP_VFS_KEY`。
-- `.github/workflows/reading-pipeline.yml`：文本快照。构建任务读取密钥并比对、构建候选包；不带密钥的验收任务按固定的 Endfield-MCP 提交运行消费端验收脚本；两者通过后才发布，默认只演练不发布。需配置 Repository Secret：`EFDP_VFS_KEY` 和 `EFDP_BUNDLE`（容器参数文件的内容）。
+- `.github/workflows/reading-pipeline.yml`：文本快照。构建任务读取密钥并比对、构建候选包；不带密钥的验收任务按固定的 Endfield-MCP 提交运行消费端验收脚本——手动运行必须以 `mcp_ref` 传入已评审的完整 40 位提交 SHA，计划任务则要求先在工作流中将 `READING_MCP_REF` 设置为已评审提交 SHA 后才能添加（两者都必须是完整提交 SHA，否则验收直接失败）；两者通过后才发布，默认只演练不发布。需配置 Repository Secret：`EFDP_VFS_KEY` 和 `EFDP_BUNDLE`（容器参数文件的内容）。
 
 ## 致谢
 
