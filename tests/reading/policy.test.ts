@@ -143,13 +143,17 @@ describe("publication rules", () => {
     });
     expect(judgePublication(withIdentity(changed, { revision: 1 }), newest, 1, false)).toMatchObject({ ok: false });
     // Changed rules on the same inputs count as new content: refused without
-    // a named revision, publishable as a higher revision with one.
-    const rules = withIdentity(committed, { rules: RULES + 1, revision: 2 });
-    expect(judgePublication(rules, newest, undefined, false)).toMatchObject({
+    // a named revision, publishable as a higher revision with one. The pair a
+    // real run exercises is a published rules-1 baseline against a rules-2
+    // candidate; RULES + 1 is not a supported value and could never reach the
+    // judge past the manifest parse gate.
+    const rulesOne = published("reading-fixture_1_main_1-r1", withIdentity(committed, { rules: 1 }));
+    const rules = withIdentity(committed, { revision: 2 });
+    expect(judgePublication(rules, rulesOne, undefined, false)).toMatchObject({
       ok: false,
       reason: expect.stringMatching(/--revision/),
     });
-    expect(judgePublication(rules, newest, 2, false)).toEqual({
+    expect(judgePublication(rules, rulesOne, 2, false)).toEqual({
       ok: true,
       tag: "reading-fixture_1_main_1-r2",
       kind: "revision",
