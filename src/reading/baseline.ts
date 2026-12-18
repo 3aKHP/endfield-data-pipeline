@@ -100,11 +100,22 @@ export async function fetchManifest(
   return parseManifest(JSON.parse(await downloadManifest(repo, tag, gh)));
 }
 
-/** Newest release whose manifest is readable and agrees with its tag. */
+/** Warn the operator, on the human stream only, about a release ignored for its content. */
+function warnUnusableManifest(skip: { tag: string; reason: string }): void {
+  process.stderr.write(`warning: release ${skip.tag} was ignored for the baseline: ${skip.reason}\n`);
+}
+
+/**
+ * Newest release whose manifest is readable and agrees with its tag. A
+ * release whose manifest cannot be trusted is skipped — never the failure —
+ * and recorded in `skipped` and warned about on stderr, so an older release
+ * is never silently presented as the newest baseline.
+ */
 export async function newestPublished(
   repo: string,
   tags: Baseline["tags"],
   gh: GhRunner = ghCli,
+  skipped: Baseline["skipped"] = [],
 ): Promise<Published | null> {
   for (const { tag } of [...tags].reverse()) {
     let manifest: ReadingManifest;
@@ -114,6 +125,9 @@ export async function newestPublished(
       if (error instanceof ReadingContractError || error instanceof SyntaxError) {
         // The asset is there but is not a manifest this code can trust;
         // this release is skipped, not the failure.
+        const reason = "unusable manifest";
+        skipped.push({ tag, reason });
+        warnUnusableManifest({ tag, reason });
         continue;
       }
       // A fetch that still fails after its retries fails the whole attempt:
@@ -128,6 +142,9 @@ export async function newestPublished(
     ) {
       return { tag, res: parsed.res, revision: parsed.revision, manifest };
     }
+    const reason = "manifest disagrees with its tag";
+    skipped.push({ tag, reason });
+    warnUnusableManifest({ tag, reason });
   }
   return null;
 }
@@ -168,5 +185,5 @@ export async function loadBaseline(repo: string, gh: GhRunner = ghCli): Promise<
     const order = compareResVersion(a.res, b.res) ?? 0;
     return order !== 0 ? order : a.revision - b.revision;
   });
-  return { newest: await newestPublished(repo, tags, gh), tags, skipped };
+  return { newest: await newestPublished(repo, tags, gh, skipped), tags, skipped };
 }
