@@ -7,7 +7,7 @@
  * and verified a second time, and only then marked as a regular release.
  * A snapshot release is never marked Latest.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ghSucceeds, runGh } from "../github.js";
@@ -26,7 +26,7 @@ import {
   type ReadingCoverage,
   type ReadingManifest,
 } from "./contract.js";
-import { downloadAnonymous, fetchJsonAnonymous } from "./download.js";
+import { downloadAnonymous } from "./download.js";
 import { verifyPackage } from "./verify.js";
 
 export type PublicationKind = "first" | "new-version" | "revision";
@@ -154,6 +154,13 @@ export interface PublishOptions {
   report?: string;
   /** Published baseline, for callers that already hold one. Read from the repository otherwise. */
   baseline?: Baseline;
+  /**
+   * Test seam for the execute path: the gh runner pair and the anonymous
+   * downloader, replaced by fakes so the publication flow can run without a
+   * network. Defaults to the real ones.
+   */
+  gh?: { run: typeof runGh; succeeds: typeof ghSucceeds };
+  download?: typeof downloadAnonymous;
 }
 
 export interface PublishReport {
@@ -183,6 +190,8 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
   );
   const reportPath = options.report ?? `${options.dir.replace(/\/+$/, "")}.report.json`;
   const steps: string[] = ["verified local package"];
+  const gh = options.gh ?? { run: runGh, succeeds: ghSucceeds };
+  const download = options.download ?? downloadAnonymous;
   if (options.execute) {
     // Only the formal input is publishable, and only with the report of that very build.
     const build = JSON.parse(readFileSync(reportPath, "utf8")) as {
@@ -216,10 +225,10 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
     return { ...summary, execute: false, steps, publishedAt: null };
   }
 
-  if (await ghSucceeds(["release", "view", tag, "--repo", options.repo])) {
+  if (await gh.succeeds(["release", "view", tag, "--repo", options.repo])) {
     throw new Error(`release ${tag} already exists; a tag is never overwritten`);
   }
-  if (await ghSucceeds(["api", `repos/${options.repo}/git/ref/tags/${tag}`])) {
+  if (await gh.succeeds(["api", `repos/${options.repo}/git/ref/tags/${tag}`])) {
     throw new Error(`tag ${tag} already exists; a tag is never overwritten`);
   }
   const assets = READING_ASSETS.map((name) => join(options.dir, name));
@@ -232,17 +241,17 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
     const notesFile = join(work, "notes.md");
     writeFileSync(notesFile, notes, { mode: 0o600 });
     const target = manifest.producer.commit ? ["--target", manifest.producer.commit] : [];
-    await runGh([
+    await gh.run([
       "release", "create", tag, ...assets, "--repo", options.repo, "--title", title,
       "--notes-file", notesFile, "--draft", "--latest=false", ...target,
     ]);
     steps.push("draft release with the three assets");
-    await runGh(["release", "edit", tag, "--repo", options.repo, "--draft=false", "--prerelease", "--latest=false"]);
+    await gh.run(["release", "edit", tag, "--repo", options.repo, "--draft=false", "--prerelease", "--latest=false"]);
     steps.push("exposed as a prerelease, which consumers ignore");
     const anonymous = join(work, "anonymous");
     mkdirSync(anonymous, { mode: 0o700 });
     for (const name of READING_ASSETS) {
-      await downloadAnonymous(
+      await download(
         `https://github.com/${options.repo}/releases/download/${tag}/${name}`,
         join(anonymous, name),
         LIMITS[name],
@@ -250,31 +259,66 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
     }
     steps.push("downloaded again without credentials");
     const again = await verifyPackage(anonymous);
-    if (again.snapshot !== manifest.snapshot || again.gzip.sha256 !== manifest.gzip.sha256) {
+    if (
+      again.snapshot !== manifest.snapshot ||
+      again.coverage.sha256 !== manifest.coverage.sha256 ||
+      again.gzip.sha256 !== manifest.gzip.sha256 ||
+      again.database.sha256 !== manifest.database.sha256
+    ) {
       throw new Error("the anonymous download is not the package that was uploaded");
     }
     steps.push("anonymous copy verified");
-    await runGh(["release", "edit", tag, "--repo", options.repo, "--prerelease=false", "--latest=false"]);
+    await gh.run(["release", "edit", tag, "--repo", options.repo, "--prerelease=false", "--latest=false"]);
     isPublic = true;
     steps.push("marked as a regular release, not Latest");
-    const release = await fetchJsonAnonymous<{
+    // The final confirmation reads release metadata through the authenticated
+    // gh CLI. An unauthenticated api.github.com call shares the per-IP
+    // anonymous quota with every other tenant of the runner's NAT address, so
+    // a rate limit there would fail the job after a fully verified
+    // publication — and a re-run would stop at "release already exists". The
+    // bytes were already proven anonymously against the verified package
+    // above; this read only re-checks what that download cannot see: that the
+    // public release is neither draft nor prerelease and still lists exactly
+    // the verified assets, byte sizes included.
+    const release = JSON.parse(
+      await gh.run(["api", `repos/${options.repo}/releases/tags/${tag}`]),
+    ) as {
       draft: boolean;
       prerelease: boolean;
-      assets: Array<{ name: string }>;
-    }>(`https://api.github.com/repos/${options.repo}/releases/tags/${tag}`);
-    const names = release.assets.map((a) => a.name).sort();
-    if (release.draft || release.prerelease || JSON.stringify(names) !== JSON.stringify([...READING_ASSETS].sort())) {
-      throw new Error(`release ${tag} is not visible as published with exactly three assets`);
+      assets: Array<{ name: string; size: number }>;
+    };
+    const expected = READING_ASSETS.map((name) => ({
+      name,
+      size: statSync(join(options.dir, name)).size,
+    }));
+    const listed = (a: { name: string; size: number }) => `${a.name} ${a.size}`;
+    if (release.draft || release.prerelease) {
+      throw new Error(`release ${tag} is public but still marked draft or prerelease`);
     }
-    steps.push("confirmed through the anonymous API");
+    if (
+      JSON.stringify(release.assets.map(listed).sort()) !==
+      JSON.stringify(expected.map(listed).sort())
+    ) {
+      throw new Error(`release ${tag} does not carry exactly the three verified assets`);
+    }
+    steps.push("confirmed as a regular release carrying the verified assets");
     return { ...summary, execute: true, steps, publishedAt: new Date().toISOString() };
   } catch (error) {
     if (!isPublic) {
-      // Nothing was ever visible to consumers; take the half-finished release away.
-      await runGh(["release", "delete", tag, "--repo", options.repo, "--yes", "--cleanup-tag"]).catch(
-        () => undefined,
-      );
-      steps.push("removed the unpublished release");
+      // Nothing was ever visible to consumers; take the half-finished release
+      // away. A cleanup that fails must be reported, not hidden: a stray
+      // draft release and its tag would otherwise sit there unowned.
+      const reason = error instanceof Error ? error.message : String(error);
+      try {
+        await gh.run(["release", "delete", tag, "--repo", options.repo, "--yes", "--cleanup-tag"]);
+        steps.push("removed the unpublished release");
+      } catch (cleanup) {
+        const cleanupReason = cleanup instanceof Error ? cleanup.message : String(cleanup);
+        throw new Error(
+          `publication failed (${reason}); removing the unpublished release failed too ` +
+            `(${cleanupReason}), so the draft release ${tag} and its tag are still in the repository`,
+        );
+      }
     }
     throw error;
   } finally {
