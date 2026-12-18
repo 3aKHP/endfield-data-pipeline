@@ -51,8 +51,15 @@ export const READING_INSERT = {
 export function createReadingDatabase(path: string): Database {
   const db = new Database(path, { create: true });
   db.exec(READING_DDL);
-  db.exec(READING_INDEXES);
   return db;
+}
+
+/**
+ * Add the lookup indexes. Bulk loads are faster before the indexes exist, so
+ * a build calls this once its rows are in; the fixture calls it right away.
+ */
+export function createReadingIndexes(db: Database): void {
+  db.exec(READING_INDEXES);
 }
 
 export interface StampedIdentity extends ReadingIdentity {

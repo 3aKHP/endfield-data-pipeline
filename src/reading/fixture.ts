@@ -24,6 +24,7 @@ import {
   READING_INSERT,
   coverageDocument,
   createReadingDatabase,
+  createReadingIndexes,
   serializeCoverage,
   stampIdentity,
 } from "./database.js";
@@ -200,6 +201,7 @@ export function buildFixture(): FixtureBuild {
     const selected = selectedFingerprint(fixtureEntries());
     const databasePath = join(work, "endfield.sqlite");
     const db = createReadingDatabase(databasePath);
+    createReadingIndexes(db);
     let snapshot: string;
     let coverage: string;
     try {
