@@ -16,6 +16,7 @@ import { runPackage } from "./pipeline/package.js";
 import { runPublish } from "./pipeline/publish.js";
 import type { CheckState, DatasetsConfig, ProbesConfig } from "./pipeline/types.js";
 import { runValidate } from "./pipeline/validate.js";
+import { runReadingCli } from "./reading/cli.js";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -95,6 +96,12 @@ async function readSavedState(stateFile: string): Promise<CheckState> {
 }
 
 async function main(): Promise<void> {
+  // Text snapshots have their own command tree and exit codes.
+  if (process.argv[2] === "reading") {
+    process.exitCode = await runReadingCli(process.argv.slice(3));
+    return;
+  }
+
   const opts = parseCliArgs(process.argv.slice(2));
   const paths = resolveWorkdir(opts.workdir);
   const { datasets, probes } = await loadConfigs();
@@ -279,6 +286,7 @@ async function main(): Promise<void> {
           "  package   Build endfield-tables.zip + endfield-worldview.zip + endfield-story-CN.zip + manifest.json",
           "  publish   Publish Release (dry-run by default; pass --execute to publish)",
           "  run       Execute full pipeline end-to-end",
+          "  reading   Text snapshots: build, check, diff, publish (see 'efdp reading help')",
         ].join("\n"),
       );
     }

@@ -7,6 +7,7 @@ import {
   WORLDVIEW_ASSET_NAME,
   type WorkdirPaths,
 } from "../config.js";
+import { runGh } from "../github.js";
 import type { PipelineManifest } from "./types.js";
 
 function formatBytes(bytes: number): string {
@@ -74,17 +75,6 @@ export function renderReleaseNotes(manifest: PipelineManifest): string {
   );
 
   return lines.join("\n");
-}
-
-async function runGh(args: string[]): Promise<string> {
-  const proc = Bun.spawn(["gh", ...args], { stdout: "pipe", stderr: "pipe" });
-  const exit = await proc.exited;
-  const stdout = await new Response(proc.stdout).text();
-  const stderr = await new Response(proc.stderr).text();
-  if (exit !== 0) {
-    throw new Error(`gh ${args.join(" ")} failed (exit ${exit}): ${stderr.trim()}`);
-  }
-  return stdout.trim();
 }
 
 export async function runPublish(
