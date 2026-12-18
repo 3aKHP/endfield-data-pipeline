@@ -148,13 +148,15 @@ async function build(args: Arguments): Promise<number> {
     };
     writeReport(reportPath, full);
     process.stdout.write(JSON.stringify({ out, report: reportPath, ...summary(report) }, null, 2) + "\n");
+    warnUnknownLevelObjectVersion(report);
     return EXIT_OK;
   } finally {
     memory.stop();
   }
 }
 
-function summary(report: BuildReport): Record<string, unknown> {
+/** The machine-readable shape of a build's line on stdout. */
+export function summary(report: BuildReport): Record<string, unknown> {
   return {
     mode: report.mode,
     snapshot: report.manifest.snapshot,
@@ -162,12 +164,29 @@ function summary(report: BuildReport): Record<string, unknown> {
     revision: report.manifest.revision,
     versions: report.versions,
     counts: report.counts,
+    unknownLevelObjectVersion: report.extraction.levels.unknownLevelObjectVersion,
     stage: report.stage,
     fetch: report.fetch,
     stages: report.stages,
     rssAfter: report.rssAfter,
     elapsedMs: report.elapsedMs,
   };
+}
+
+/**
+ * A level-object reference whose version word is unknown was skipped and
+ * counted. A new version word must be visible to whoever reads the workflow
+ * log, not only inside the uploaded report artifact. Human output only:
+ * stdout carries the machine-readable report.
+ */
+export function warnUnknownLevelObjectVersion(report: BuildReport): void {
+  const unknown = report.extraction.levels.unknownLevelObjectVersion;
+  if (unknown > 0) {
+    process.stderr.write(
+      `[efdp reading] warning: ${unknown} level-object reference positions use an unknown ` +
+        "version word and were skipped; look for a new version word in the game data\n",
+    );
+  }
 }
 
 function checkExit(report: CheckReport): number {
@@ -227,6 +246,7 @@ async function run(args: Arguments): Promise<number> {
         ...built,
         runtime: { bun: Bun.version, peakRss: memory.stop() },
       });
+      warnUnknownLevelObjectVersion(built);
     }
     if (checked.status === "drift" && out && checked.baseline) {
       drift = await diffReading({ candidate: out, baseline: checked.baseline.tag, repo });
