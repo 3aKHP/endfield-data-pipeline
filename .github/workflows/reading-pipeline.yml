@@ -14,10 +14,11 @@ name: Reading Pipeline
 #   publish  draft, anonymous verification while still a prerelease, then a
 #          regular release that is never Latest.
 #
-# Scheduled since the first publication and the no-change short-circuit were
-# both observed (2026-12-19). A scheduled run publishes what the consumer gate
-# accepts, exactly as a manual publishing run does; the gate checks out
-# READING_MCP_REF below, a reviewed Endfield-MCP commit.
+# Scheduled runs only check, build, gate and upload reports (2026-12-19).
+# Automatic promotion is disabled: publish runs only on an explicit
+# workflow_dispatch from refs/heads/main with dry_run set to false, after a
+# successful build and consumer gate. The gate checks out READING_MCP_REF
+# below, a reviewed Endfield-MCP commit.
 on:
   schedule:
     # Every six hours, offset from the tables pipeline's slot. An unchanged
@@ -226,12 +227,36 @@ jobs:
   publish:
     name: Publish
     needs: [build, gate]
-    if: needs.build.outputs.status == 'built' && needs.gate.result == 'success' && !inputs.dry_run
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.inputs.dry_run == 'false' &&
+      inputs.dry_run == false &&
+      needs.build.result == 'success' &&
+      needs.build.outputs.status == 'built' &&
+      needs.gate.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
     steps:
+      - name: Verify explicit publish authorization
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DRY_RUN_RAW: ${{ github.event.inputs.dry_run }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          BUILD_STATUS: ${{ needs.build.outputs.status }}
+          GATE_RESULT: ${{ needs.gate.result }}
+        run: |
+          set -euo pipefail
+          test "$EVENT_NAME" = "workflow_dispatch"
+          test "$REF" = "refs/heads/main"
+          test "$DRY_RUN_RAW" = "false"
+          test "$BUILD_RESULT" = "success"
+          test "$BUILD_STATUS" = "built"
+          test "$GATE_RESULT" = "success"
+
       - uses: actions/checkout@v4
         with:
           # The publish step talks to GitHub only through the gh CLI, whose
