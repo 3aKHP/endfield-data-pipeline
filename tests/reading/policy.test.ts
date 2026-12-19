@@ -376,7 +376,13 @@ describe("publication rules", () => {
       manifestPath,
       JSON.stringify({ ...written, producer: { ...written.producer, commit: "f".repeat(40) } }, null, 2),
     );
-    writeFileSync(`${dir}.report.json`, JSON.stringify({ mode: "cdn", manifest: { snapshot: first.snapshot } }));
+    writeFileSync(
+      `${dir}.report.json`,
+      JSON.stringify({
+        mode: "cdn",
+        manifest: { snapshot: first.snapshot, database: { sha256: written.database.sha256 } },
+      }),
+    );
     return {
       dir,
       sizes: new Map(READING_ASSETS.map((asset) => [asset, statSync(join(dir, asset)).size])),

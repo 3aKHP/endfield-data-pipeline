@@ -97,6 +97,7 @@ export interface BuildReport {
     region: string;
     selected: string;
     revision: number;
+    database: { sha256: string };
   };
   counts: Record<string, number>;
   locales: Array<{ lang: string; n: number }>;
@@ -339,6 +340,7 @@ function assemble(options: BuildOptions, work: string, prepared: Prepared): Buil
         region: READING_REGION,
         selected,
         revision: manifest.revision,
+        database: { sha256: manifest.database.sha256 },
       },
       counts,
       locales,

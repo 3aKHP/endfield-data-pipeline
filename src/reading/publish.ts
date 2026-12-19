@@ -7,6 +7,7 @@
  * and verified a second time, and only then marked as a regular release.
  * A snapshot release is never marked Latest.
  */
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,6 +28,7 @@ import {
   type ReadingManifest,
 } from "./contract.js";
 import { downloadAnonymous } from "./download.js";
+import { computeRegressions, type DiffReport } from "./diff.js";
 import { verifyPackage } from "./verify.js";
 
 export type PublicationKind = "first" | "new-version" | "revision";
@@ -69,6 +71,12 @@ export function judgePublication(
       return { ok: false, reason: "the first publication must be revision 1" };
     }
     return { ok: true, tag, kind: "first" };
+  }
+  if (registerBaseline) {
+    return {
+      ok: false,
+      reason: `cannot use --register-baseline once a published snapshot exists (${newest.tag})`,
+    };
   }
   // Positive when the candidate is newer than what was published.
   const order = compareResVersion(versions.res, newest.res);
@@ -152,6 +160,12 @@ export interface PublishOptions {
   registerBaseline: boolean;
   /** Build report of the package. Defaults to `<dir>.report.json`. */
   report?: string;
+  /** Consumer acceptance JSON report to bind against the candidate and baseline. */
+  acceptanceReport?: string;
+  /** Producer cross-generation diff JSON report to enforce against regressions. */
+  diffReport?: string;
+  /** Reviewed approval JSON (`efdp-reading-approval/1`) authorizing exact diff regressions. */
+  approval?: string;
   /** Published baseline, for callers that already hold one. Read from the repository otherwise. */
   baseline?: Baseline;
   /**
@@ -321,8 +335,164 @@ function leftoverNote(
       : `the ${kind} ${tag} predates this run and stays untouched`;
 }
 
+const HEX64 = /^[0-9a-f]{64}$/;
+
+interface ApprovalRecord {
+  schema: "efdp-reading-approval/1";
+  reason: string;
+  baselineSnapshot: string;
+  candidateSnapshot: string;
+  candidateDatabaseSha256: string;
+  baselineDatabaseSha256?: string;
+  approvedChanges: string[];
+}
+
+function loadApprovalRecord(path: string): ApprovalRecord {
+  const a = JSON.parse(readFileSync(path, "utf8")) as Partial<ApprovalRecord>;
+  if (
+    !a ||
+    a.schema !== "efdp-reading-approval/1" ||
+    typeof a.reason !== "string" ||
+    !a.reason.trim() ||
+    typeof a.baselineSnapshot !== "string" ||
+    !HEX64.test(a.baselineSnapshot) ||
+    typeof a.candidateSnapshot !== "string" ||
+    !HEX64.test(a.candidateSnapshot) ||
+    typeof a.candidateDatabaseSha256 !== "string" ||
+    !HEX64.test(a.candidateDatabaseSha256) ||
+    (a.baselineDatabaseSha256 !== undefined &&
+      (typeof a.baselineDatabaseSha256 !== "string" ||
+        !HEX64.test(a.baselineDatabaseSha256))) ||
+    !Array.isArray(a.approvedChanges) ||
+    a.approvedChanges.length === 0 ||
+    a.approvedChanges.some((c) => typeof c !== "string" || !c.trim() || c.includes("*"))
+  ) {
+    throw new Error(`approval record ${path} is malformed or contains wildcard waivers`);
+  }
+  return a as ApprovalRecord;
+}
+
+function verifyAcceptanceBinding(
+  acceptancePath: string,
+  manifest: ReadingManifest,
+  manifestBytes: Buffer,
+  baselineSnapshot: string | null,
+): void {
+  const report = JSON.parse(readFileSync(acceptancePath, "utf8")) as {
+    ok?: unknown;
+    package?: {
+      snapshot?: unknown;
+      databaseSha256?: unknown;
+      gzipSha256?: unknown;
+      coverageSha256?: unknown;
+      manifestSha256?: unknown;
+    };
+    baseline?: {
+      baselineSnapshot?: unknown;
+    };
+  };
+  if (report.ok !== true) {
+    throw new Error(`acceptance report ${acceptancePath} did not pass (ok !== true)`);
+  }
+  const manifestSha256 = createHash("sha256").update(manifestBytes).digest("hex");
+  const pkg = report.package;
+  if (
+    !pkg ||
+    pkg.snapshot !== manifest.snapshot ||
+    pkg.databaseSha256 !== manifest.database.sha256 ||
+    pkg.gzipSha256 !== manifest.gzip.sha256 ||
+    pkg.coverageSha256 !== manifest.coverage.sha256 ||
+    pkg.manifestSha256 !== manifestSha256
+  ) {
+    throw new Error(
+      `acceptance report ${acceptancePath} does not match the candidate package digests (asset may have changed after gating)`,
+    );
+  }
+  if (baselineSnapshot !== null && report.baseline?.baselineSnapshot !== baselineSnapshot) {
+    throw new Error(
+      `acceptance report ${acceptancePath} was gated against baseline ${String(report.baseline?.baselineSnapshot)}, not current baseline ${baselineSnapshot}`,
+    );
+  }
+}
+
+function verifyDiffBinding(
+  diffPath: string,
+  manifest: ReadingManifest,
+  baselineSnapshot: string,
+  baselineDatabaseSha256: string,
+  approvalPath?: string,
+): void {
+  const diff = JSON.parse(readFileSync(diffPath, "utf8")) as {
+    schema?: unknown;
+    candidate?: { snapshot?: unknown };
+    baseline?: { snapshot?: unknown };
+    regressions?: unknown;
+  };
+  if (diff.schema !== "efdp-reading-diff/1") {
+    throw new Error(`diff report ${diffPath} has unexpected schema ${String(diff.schema)}`);
+  }
+  if (diff.candidate?.snapshot !== manifest.snapshot) {
+    throw new Error(
+      `diff report ${diffPath} candidate snapshot mismatch (expected ${manifest.snapshot})`,
+    );
+  }
+  if (diff.baseline?.snapshot !== baselineSnapshot) {
+    throw new Error(
+      `diff report ${diffPath} baseline snapshot ${String(diff.baseline?.snapshot)} does not match current baseline ${baselineSnapshot}`,
+    );
+  }
+  if (!Array.isArray(diff.regressions)) {
+    throw new Error(`diff report ${diffPath} is missing regressions array`);
+  }
+  if (diff.regressions.some((r) => typeof r !== "string" || !r.trim())) {
+    throw new Error(`diff report ${diffPath} contains malformed regression entry`);
+  }
+  const reported = diff.regressions as string[];
+  // Recompute deterministically from the structured diff payload when present
+  // so a truncated/edited `regressions: []` cannot bypass the gate.
+  let computed: string[] = [];
+  if (
+    "words" in diff &&
+    "origins" in diff &&
+    "missions" in diff &&
+    "links" in diff &&
+    "sns" in diff &&
+    "graph" in diff &&
+    "tracks" in diff &&
+    "resources" in diff &&
+    "levels" in diff
+  ) {
+    computed = computeRegressions(diff as unknown as Omit<DiffReport, "regressions">);
+  }
+  const regressions = [...new Set([...reported, ...computed])];
+  if (regressions.length === 0) return;
+  if (!approvalPath) {
+    throw new Error(
+      `diff report ${diffPath} has ${regressions.length} unapproved regression(s): ${regressions.slice(0, 5).join("; ")}`,
+    );
+  }
+  const approval = loadApprovalRecord(approvalPath);
+  if (
+    approval.baselineSnapshot !== baselineSnapshot ||
+    approval.candidateSnapshot !== manifest.snapshot ||
+    approval.candidateDatabaseSha256 !== manifest.database.sha256 ||
+    (approval.baselineDatabaseSha256 !== undefined &&
+      approval.baselineDatabaseSha256 !== baselineDatabaseSha256)
+  ) {
+    throw new Error(`approval record ${approvalPath} does not match the compared generation identities`);
+  }
+  const allowed = new Set(approval.approvedChanges);
+  const unapproved = regressions.filter((r) => !allowed.has(r));
+  if (unapproved.length > 0) {
+    throw new Error(
+      `unapproved diff regression(s): ${unapproved.slice(0, 5).join("; ")}`,
+    );
+  }
+}
+
 export async function publishReading(options: PublishOptions): Promise<PublishReport> {
   const manifest = await verifyPackage(options.dir);
+  const manifestBytes = readFileSync(join(options.dir, READING_MANIFEST_NAME));
   const versions = readingVersions(manifest);
   const coverage = parseCoverage(
     JSON.parse(readFileSync(join(options.dir, READING_COVERAGE_NAME), "utf8")),
@@ -335,9 +505,13 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
     // Only the formal input is publishable, and only with the report of that very build.
     const build = JSON.parse(readFileSync(reportPath, "utf8")) as {
       mode?: string;
-      manifest?: { snapshot?: string };
+      manifest?: { snapshot?: string; database?: { sha256?: string } };
     };
-    if (build.mode !== "cdn" || build.manifest?.snapshot !== manifest.snapshot) {
+    if (
+      build.mode !== "cdn" ||
+      build.manifest?.snapshot !== manifest.snapshot ||
+      build.manifest?.database?.sha256 !== manifest.database.sha256
+    ) {
       throw new Error(
         `only a package built in cdn mode with a matching build report can be published (${reportPath})`,
       );
@@ -346,9 +520,36 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
   // Before anything touches the network: the tag would otherwise land on the
   // default branch head, and the refusal must not depend on the baseline.
   if (!manifest.producer.commit) throw new Error(NO_COMMIT_REASON);
-  const baseline = options.baseline ?? (await loadBaseline(options.repo));
+  const baseline = options.baseline ?? (await loadBaseline(options.repo, gh));
   const verdict = judgePublication(manifest, baseline.newest, options.revision, options.registerBaseline);
   if (!verdict.ok) throw new Error(verdict.reason);
+  if (options.acceptanceReport) {
+    verifyAcceptanceBinding(
+      options.acceptanceReport,
+      manifest,
+      manifestBytes,
+      baseline.newest?.manifest.snapshot ?? null,
+    );
+    steps.push("verified acceptance report binding");
+  } else if (options.execute && baseline.newest) {
+    throw new Error(
+      `a published baseline exists (${baseline.newest.tag}); --acceptance is required before publishing`,
+    );
+  }
+  if (baseline.newest && options.diffReport) {
+    verifyDiffBinding(
+      options.diffReport,
+      manifest,
+      baseline.newest.manifest.snapshot,
+      baseline.newest.manifest.database.sha256,
+      options.approval,
+    );
+    steps.push("verified cross-generation diff report");
+  } else if (options.execute && baseline.newest && !options.diffReport) {
+    throw new Error(
+      `a published baseline exists (${baseline.newest.tag}); --diff is required before publishing`,
+    );
+  }
   const tag = verdict.tag;
   const summary = {
     schema: "efdp-reading-publish/1" as const,
@@ -362,6 +563,19 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
   if (!options.execute) {
     steps.push("dry-run: nothing was created");
     return { ...summary, execute: false, steps, publishedAt: null };
+  }
+  if (!options.baseline) {
+    // Re-check baseline right before writing so a concurrent promotion forces re-validation.
+    const latest = await loadBaseline(options.repo, gh);
+    if (
+      latest.newest?.tag !== baseline.newest?.tag ||
+      latest.newest?.manifest.snapshot !== baseline.newest?.manifest.snapshot ||
+      latest.newest?.manifest.database.sha256 !== baseline.newest?.manifest.database.sha256
+    ) {
+      throw new Error(
+        `published baseline moved during validation (${baseline.newest?.tag ?? "none"} → ${latest.newest?.tag ?? "none"}); re-run gating`,
+      );
+    }
   }
 
   await assertFree(
