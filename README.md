@@ -16,8 +16,9 @@
 check     官方 HG CN Launcher API 版本与 Table 组索引指纹检测，未变则短路
 fetch     下载并解密 Table .blc → HTTP Range 按需拉取目标文件 → ChaCha20 解密 + MD5 校验 → SparkBuffer 转 JSON
 merge     基线 Release ⊕ 新解包树 → 候选树（历史键保留，新键覆盖/新增）
+story     按需构建 CN 剧情对话场景树（`endfield-story-CN`）
 validate  契约文件、记录数下限、累积非回归、代表性干员与跨表 i18n 探针
-package   产出 endfield-tables.zip + manifest.json（含 SHA-256、指标与指纹）
+package   产出 `endfield-tables.zip`、`endfield-worldview.zip`、`endfield-story-CN.zip` 与 `manifest.json`（含 SHA-256、指标与指纹）
 publish   创建 draft Release → 上传资产 → 取消 draft 并标记 Latest（默认 dry-run）
 ```
 
@@ -30,7 +31,7 @@ publish   创建 draft Release → 上传资产 → 取消 draft 并标记 Lates
 - **库格式**：清单 `schema` 为 `efdp-reading/v1`，另记提取规则修订 `rules` 和库内 `user_version`。消费端只按受支持的格式和规则判断能否读库，不比较两端的软件版本。
 - **身份**：`snapshot` 只由选中的逻辑资源和提取规则决定。资源重新分块、无关图片更新都不会改变它，也不会触发重新发布。
 - **发现**：标签为 `reading-<资源版本>-r<N>`，每版从 `r1` 起。消费端按资源版本序和数值修订选取，不依赖 Latest，也不依赖发布时间；快照 Release 不标记为 Latest。
-- **修订**：同一资源版本下，选中输入没有变化时短路；发生变化时自动发布停止并输出差异，须确认后以更高的修订发布。已有标签不会被覆盖，首次发布须显式登记。
+- **修订**：同一资源版本下，选中输入与规则均未变化时短路；输入或规则发生变化时自动发布停止并输出差异（exit 2），须确认后以显式更高的修订发布。已有标签不会被覆盖，首次发布须显式登记并通过消费端验收。
 - **范围**：快照只反映构建当次读取的输入，不与历史发布累积合并。
 
 ```bash
@@ -46,8 +47,11 @@ bun run efdp reading build --mode installed --out work/installed
 # 比较两个快照包的内容
 bun run efdp reading diff --candidate work/reading --baseline reading-<资源版本>-r1
 
-# 预览发布；加 --execute 才真正执行
-bun run efdp reading publish --dir work/reading --execute
+# 预览发布（只读校验；需传入消费端验收报告，已有基线时还需传 --diff；可按需附 --approval）
+bun run efdp reading publish --dir work/reading --acceptance work/acceptance.json --diff work/reading.diff.json
+
+# 正式执行发布（显式加 --execute）
+bun run efdp reading publish --dir work/reading --acceptance work/acceptance.json --diff work/reading.diff.json --execute
 ```
 
 发布分三步：先建立草稿并上传三件资产，再以预发布状态匿名下载并复验，最后转为正式 Release。发现只考虑已发布且非预发布的 Release，因此遵循发现规则的消费端不会选中校验失败的包。
@@ -73,8 +77,8 @@ EFDP_VFS_KEY="<64-char-hex>" bun run efdp --workdir work --no-baseline run
 ## 自动化（GitHub Actions）
 
 - `.github/workflows/ci.yml`：每次 push / PR 自动执行 `typecheck` 与 `bun test`。
-- `.github/workflows/data-pipeline.yml`：每 2 小时自动巡检，有新 `res_version` 时自动解包、校验并发布 Release。需配置 Repository Secret：`EFDP_VFS_KEY`。
-- `.github/workflows/reading-pipeline.yml`：文本快照。构建任务读取密钥并比对、构建候选包；不带密钥的验收任务按固定的 Endfield-MCP 提交运行消费端验收脚本——手动运行必须以 `mcp_ref` 传入已评审的完整 40 位提交 SHA，计划任务则要求先在工作流中将 `READING_MCP_REF` 设置为已评审提交 SHA 后才能添加（两者都必须是完整提交 SHA，否则验收直接失败）；两者通过后才发布，默认只演练不发布。需配置 Repository Secret：`EFDP_VFS_KEY` 和 `EFDP_BUNDLE`（容器参数文件的内容）。
+- `.github/workflows/reading-pipeline.yml`：文本快照主通道（对标 `akdp` 无人值守模式）。每 6 小时定时巡检（`47 */6 * * *`）：上游未变时短路；检测到新 `res_version` 且消费端验收（`accept:reading --strict-baseline`）与生产端差异门禁均零回归通过时，**自动发布**新的 `reading-<res>-r1` Release。若触发同版本漂移（`build` 退出码 2）、内容减少/回归（`gate` 失败）或首次冷启动无基线，则自动停止并保留报告，待维护者核查后通过 `workflow_dispatch`（`dry_run=false`，按需传入 `revision`、`approval_file` 或 `register_baseline`）手动放行。消费端门禁提交默认取工作流内 `READING_MCP_REF`，亦可在 GitHub Repository Variables 中设置 `READING_MCP_REF`（完整 40 位提交 SHA；信任边界同 `akdp` 的 `PRTS_DATA_COMPILER_REF`，仓库变量修改权等同于维护者批准）直接切换而无需修改工作流文件；`mcp_ref` 输入参数仅限 `dry_run=true` 试验。使用 `approval_file` 放行前，须确保生效的 `READING_MCP_REF` 已指向输出 `strictBaseline`、`baselineDatabaseSha256`、`approvalSha256` 的新版 `EndField-MCP` 提交（`v0.5.2` 之后的合入提交）。已有已发布基线时，`gate` 动态下载上一代 Release 生成当轮基线（支持 `r1 → r2 → r3` 连续演进）。需配置 Repository Secret：`EFDP_VFS_KEY` 和 `EFDP_BUNDLE`（容器参数文件的内容）。
+- `.github/workflows/data-pipeline.yml`：历史逐表 JSON 通道（`data-*` Release）。`EndField-MCP 0.5+` 已切换至 `reading-*` 文本快照，因此本工作流已停用定时巡检，仅保留手动 `workflow_dispatch` 按需触发。本仓库的 GitHub Releases 专用于数据分发，不再另行发布代码版本 `v*` Release。
 
 ## 致谢
 

@@ -15,6 +15,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import {
   READING_SCHEMA,
   RULES,
+  compareResVersion,
   deriveSnapshot,
   parseCoverage,
   parseReadingTag,
@@ -114,6 +115,11 @@ describe("reading contract: identity", () => {
     expect(parseReadingTag("reading-x-r5-r3")).toEqual({ res: "x-r5", revision: 3 });
     expect(parseReadingTag("reading-a-r0")).toBeNull();
     expect(parseReadingTag("data-a-r1")).toBeNull();
+    // Unequal-length numeric tuples: shorter prefix sorts before longer tuple,
+    // matching EndField-MCP's compareRank.
+    expect(compareResVersion("a_1", "a_1-0")).toBe(-1);
+    expect(compareResVersion("a_1-0", "a_1")).toBe(1);
+    expect(compareResVersion("a_9-1", "a_10-0")).toBe(-1);
   });
 
   test("selected fingerprint and snapshot match the shared fixture", () => {

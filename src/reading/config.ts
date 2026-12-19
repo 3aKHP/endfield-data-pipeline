@@ -79,7 +79,10 @@ export interface Arguments {
 }
 
 /** Parse `--name value`, `--name=value` and `--flag` into a small lookup. */
-export function parseArguments(argv: readonly string[]): Arguments {
+export function parseArguments(
+  argv: readonly string[],
+  valueOptions?: ReadonlySet<string>,
+): Arguments {
   const positionals: string[] = [];
   const options: Record<string, string> = {};
   const flags = new Set<string>();
@@ -91,11 +94,24 @@ export function parseArguments(argv: readonly string[]): Arguments {
     }
     const equals = arg.indexOf("=");
     if (equals > 0) {
-      options[arg.slice(2, equals)] = arg.slice(equals + 1);
+      const name = arg.slice(2, equals);
+      const value = arg.slice(equals + 1);
+      if (valueOptions?.has(name) && value.length === 0) {
+        throw new Error(`--${name} requires a value`);
+      }
+      options[name] = value;
       continue;
     }
     const name = arg.slice(2);
     const next = argv[i + 1];
+    if (valueOptions?.has(name)) {
+      if (next === undefined || next.startsWith("--")) {
+        throw new Error(`--${name} requires a value`);
+      }
+      options[name] = next;
+      i++;
+      continue;
+    }
     if (next !== undefined && !next.startsWith("--")) {
       options[name] = next;
       i++;

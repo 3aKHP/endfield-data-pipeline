@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { copyFileSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -372,15 +373,33 @@ describe("publication rules", () => {
     // names the commit it was built from.
     const manifestPath = join(dir, "endfield.sqlite.manifest.json");
     const written = JSON.parse(readFileSync(manifestPath, "utf8")) as ReadingManifest;
-    writeFileSync(
-      manifestPath,
-      JSON.stringify({ ...written, producer: { ...written.producer, commit: "f".repeat(40) } }, null, 2),
-    );
+    const updatedManifest = { ...written, producer: { ...written.producer, commit: "f".repeat(40) } };
+    const manifestJson = JSON.stringify(updatedManifest, null, 2);
+    writeFileSync(manifestPath, manifestJson);
     writeFileSync(
       `${dir}.report.json`,
       JSON.stringify({
         mode: "cdn",
         manifest: { snapshot: first.snapshot, database: { sha256: written.database.sha256 } },
+      }),
+    );
+    writeFileSync(
+      `${dir}.acceptance.json`,
+      JSON.stringify({
+        ok: true,
+        package: {
+          snapshot: updatedManifest.snapshot,
+          databaseSha256: updatedManifest.database.sha256,
+          gzipSha256: updatedManifest.gzip.sha256,
+          coverageSha256: updatedManifest.coverage.sha256,
+          manifestSha256: createHash("sha256").update(manifestJson).digest("hex"),
+        },
+        baseline: {
+          strictBaseline: false,
+          baselineSnapshot: null,
+          baselineDatabaseSha256: null,
+          approvalSha256: null,
+        },
       }),
     );
     return {
@@ -389,6 +408,7 @@ describe("publication rules", () => {
       cleanup: () => {
         rmSync(dir, { recursive: true, force: true });
         rmSync(`${dir}.report.json`, { force: true });
+        rmSync(`${dir}.acceptance.json`, { force: true });
       },
     };
   }
@@ -399,6 +419,7 @@ describe("publication rules", () => {
       repo: "example/none",
       execute: true,
       registerBaseline: true,
+      acceptanceReport: `${dir}.acceptance.json`,
       baseline: EMPTY_BASELINE,
       gh,
       download: downloadFrom(dir),

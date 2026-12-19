@@ -2,9 +2,9 @@
  * `efdp reading …` — build, check, diff and publish text snapshots.
  *
  * Exit codes are part of the interface the workflow relies on:
- * `0` success (for `check` and `run`: nothing left to do), `10` an update is
- * available, `2` the upstream inputs drifted inside one resource version,
- * `1` any other failure.
+ * `0` success (up to date, new version built, or confirmed higher-revision build),
+ * `10` an update is available, `2` unconfirmed upstream drift inside one resource
+ * version (review only; pass explicit higher `--revision` to confirm), `1` error.
  */
 import { writeFileSync } from "node:fs";
 import { buildReading, type BuildMode, type BuildReport } from "./build.js";
@@ -44,7 +44,9 @@ Commands:
   check    Compare the upstream inputs with the newest published snapshot
              [--repo <owner/name>]  [--report <file>]
   run      check, then build in cdn mode when an update is available or the inputs
-          drifted; never publishes. A drift also writes <out>.diff.json and exits 2
+          drifted; never publishes. Writes <out>.diff.json against the baseline;
+          unconfirmed same-version drift exits 2, while an explicit higher
+          --revision confirms a same-version republication and exits 0 (status=built)
              --out <dir>  [--revision <N>]  [--stage <dir>]  [--keep-stage <dir>]
              [--repo <owner/name>]  [--report <file>]
   diff     Compare two snapshot packages by content
@@ -54,7 +56,7 @@ Commands:
              [--repo <owner/name>]  [--report <file>]
              [--acceptance <file>]  [--diff <file>]  [--approval <file>]
 
-Exit codes: 0 done, 10 update available, 2 drift inside a resource version, 1 error.
+Exit codes: 0 done/built, 10 update available, 2 unconfirmed drift inside a resource version, 1 error.
 
 Environment:
   EFDP_VFS_KEY       VFS key (64 hex characters)
@@ -79,8 +81,32 @@ function positiveInteger(args: Arguments, name: string, fallback: number): numbe
   return value;
 }
 
+const READING_VALUE_OPTIONS = new Set([
+  "mode",
+  "out",
+  "revision",
+  "replay-from",
+  "stage",
+  "keep-stage",
+  "report",
+  "repo",
+  "candidate",
+  "baseline",
+  "scopes",
+  "dir",
+  "acceptance",
+  "diff",
+  "approval",
+]);
+
 export async function runReadingCli(argv: readonly string[]): Promise<number> {
-  const args = parseArguments(argv);
+  let args: Arguments;
+  try {
+    args = parseArguments(argv, READING_VALUE_OPTIONS);
+  } catch (err) {
+    process.stderr.write(`efdp reading: ${err instanceof Error ? err.message : String(err)}\n`);
+    return EXIT_ERROR;
+  }
   const command = args.positionals[0];
   if (!command || command === "help" || args.flags.has("help")) {
     process.stdout.write(USAGE + "\n");
@@ -225,11 +251,34 @@ async function run(args: Arguments): Promise<number> {
   const repo = resolveRepo(args, config);
   const stageDir = out ? stageDirectory(args, out) : undefined;
   try {
+    const explicitRevision =
+      args.options["revision"] !== undefined
+        ? positiveInteger(args, "revision", 1)
+        : null;
     // The check stages the catalogs and path maps where the build will resume from them.
     const checked = await checkReading(config, { repo, stageDir });
+    if (
+      checked.status === "update_available" &&
+      explicitRevision !== null &&
+      explicitRevision !== 1
+    ) {
+      throw new Error(
+        `new resource version must start at revision 1 (got --revision ${explicitRevision})`,
+      );
+    }
+    const confirmedDrift = checked.status === "drift" && explicitRevision !== null;
+    if (confirmedDrift) {
+      const baseRev = checked.baseline?.revision ?? 0;
+      if (!checked.baseline || explicitRevision <= baseRev) {
+        throw new Error(
+          `same-version republication requires --revision greater than baseline revision ${baseRev} (got ${explicitRevision})`,
+        );
+      }
+    }
     let built: BuildReport | null = null;
     let diffReport: DiffReport | null = null;
-    // A drift is built too, so the difference can be reported; it is never published from here.
+    // A drift is built too so the difference can be reported; only an explicit
+    // higher --revision confirms a same-version republication for gating.
     if (checked.status === "update_available" || checked.status === "drift") {
       if (!out) throw new Error(`${checked.status}: pass --out to build the candidate`);
       built = await buildReading({
@@ -238,7 +287,7 @@ async function run(args: Arguments): Promise<number> {
         key: config.key,
         payload: config.payload,
         producer: producerInfo(),
-        revision: positiveInteger(args, "revision", 1),
+        revision: explicitRevision ?? 1,
         stageDir,
         keepStage: args.options["keep-stage"],
       });
@@ -270,14 +319,20 @@ async function run(args: Arguments): Promise<number> {
       build: built ? summary(built) : null,
       drift: checked.status === "drift" ? diffSummary : null,
       diff: diffSummary,
+      confirmedDrift,
       runtime: { bun: Bun.version, peakRss: memory.stop() },
     };
-    // An available update leaves a candidate ready to gate; a drift leaves it for review.
-    const status = built ? (checked.status === "drift" ? "drift" : "built") : checked.status;
+    // An available update or confirmed higher-revision drift leaves a candidate
+    // ready to gate; an unconfirmed drift stops at EXIT_DRIFT for review.
+    const status = built
+      ? checked.status === "drift" && !confirmedDrift
+        ? "drift"
+        : "built"
+      : checked.status;
     const report = { status, ...combined };
     writeReport(args.options["report"], report);
     process.stdout.write(JSON.stringify(report, null, 2) + "\n");
-    return checked.status === "drift" ? EXIT_DRIFT : EXIT_OK;
+    return checked.status === "drift" && !confirmedDrift ? EXIT_DRIFT : EXIT_OK;
   } finally {
     memory.stop();
   }
