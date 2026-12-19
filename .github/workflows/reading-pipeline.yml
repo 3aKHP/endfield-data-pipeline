@@ -14,10 +14,15 @@ name: Reading Pipeline
 #   publish  draft, anonymous verification while still a prerelease, then a
 #          regular release that is never Latest.
 #
-# Manual only for now. A schedule is added once the first publication and the
-# no-change short-circuit have been observed — and not before READING_MCP_REF
-# below has been set to a reviewed Endfield-MCP commit.
+# Scheduled since the first publication and the no-change short-circuit were
+# both observed (2026-12-19). A scheduled run publishes what the consumer gate
+# accepts, exactly as a manual publishing run does; the gate checks out
+# READING_MCP_REF below, a reviewed Endfield-MCP commit.
 on:
+  schedule:
+    # Every six hours, offset from the tables pipeline's slot. An unchanged
+    # upstream costs one catalog check and builds nothing.
+    - cron: "47 */6 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -47,11 +52,11 @@ concurrency:
 env:
   EFDP_REPO: ${{ github.repository }}
   # Reviewed Endfield-MCP commit (a full 40-hex SHA) used when mcp_ref is left
-  # empty, i.e. by scheduled runs. Left empty until a reviewed consumer commit
-  # exists; a schedule must not be added before it is set. The gate validates
-  # the ref and refuses anything that is not a full commit SHA, so an empty or
-  # branch-like value can never check out a moving target.
-  READING_MCP_REF: ""
+  # empty, i.e. by scheduled runs: the consumer commit that gated the first
+  # publication. The gate validates the ref and refuses anything that is not a
+  # full commit SHA, so a branch-like value can never check out a moving
+  # target. Raise it to a newer reviewed commit together with a manual dry run.
+  READING_MCP_REF: "3437f4cb544e59337be9bdb177578d1b58786b86"
 
 jobs:
   build:
