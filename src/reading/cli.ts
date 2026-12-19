@@ -52,6 +52,7 @@ Commands:
   publish  Publish a built snapshot; dry-run unless --execute
              --dir <dir>  [--execute]  [--revision <N>]  [--register-baseline]
              [--repo <owner/name>]  [--report <file>]
+             [--acceptance <file>]  [--diff <file>]  [--approval <file>]
 
 Exit codes: 0 done, 10 update available, 2 drift inside a resource version, 1 error.
 
@@ -227,7 +228,7 @@ async function run(args: Arguments): Promise<number> {
     // The check stages the catalogs and path maps where the build will resume from them.
     const checked = await checkReading(config, { repo, stageDir });
     let built: BuildReport | null = null;
-    let drift: DiffReport | null = null;
+    let diffReport: DiffReport | null = null;
     // A drift is built too, so the difference can be reported; it is never published from here.
     if (checked.status === "update_available" || checked.status === "drift") {
       if (!out) throw new Error(`${checked.status}: pass --out to build the candidate`);
@@ -248,20 +249,31 @@ async function run(args: Arguments): Promise<number> {
       });
       warnUnknownLevelObjectVersion(built);
     }
-    if (checked.status === "drift" && out && checked.baseline) {
-      drift = await diffReading({ candidate: out, baseline: checked.baseline.tag, repo });
-      writeReport(`${out.replace(/\/+$/, "")}.diff.json`, drift);
+    // Always diff every built candidate (both new version and same-version drift)
+    // against the previous approved baseline when one exists.
+    if (built && out && checked.baseline) {
+      diffReport = await diffReading({ candidate: out, baseline: checked.baseline.tag, repo });
+      writeReport(`${out.replace(/\/+$/, "")}.diff.json`, diffReport);
     }
+    const diffSummary = diffReport
+      ? {
+          report: `${out!.replace(/\/+$/, "")}.diff.json`,
+          baseline: diffReport.baseline,
+          candidate: diffReport.candidate,
+          sameInputs: diffReport.sameInputs,
+          tables: diffReport.tables,
+          regressions: diffReport.regressions,
+        }
+      : null;
     const combined = {
       check: checked,
       build: built ? summary(built) : null,
-      drift: drift
-        ? { report: `${out}.diff.json`, baseline: drift.baseline, candidate: drift.candidate, tables: drift.tables }
-        : null,
+      drift: checked.status === "drift" ? diffSummary : null,
+      diff: diffSummary,
       runtime: { bun: Bun.version, peakRss: memory.stop() },
     };
-    // An available update leaves a candidate ready to publish; a drift leaves it for review.
-    const status = built ? (drift ? "drift" : "built") : checked.status;
+    // An available update leaves a candidate ready to gate; a drift leaves it for review.
+    const status = built ? (checked.status === "drift" ? "drift" : "built") : checked.status;
     const report = { status, ...combined };
     writeReport(args.options["report"], report);
     process.stdout.write(JSON.stringify(report, null, 2) + "\n");
@@ -293,6 +305,9 @@ async function publish(args: Arguments): Promise<number> {
     revision: args.options["revision"] === undefined ? undefined : positiveInteger(args, "revision", 1),
     registerBaseline: args.flags.has("register-baseline"),
     report: args.options["report"],
+    acceptanceReport: args.options["acceptance"],
+    diffReport: args.options["diff"],
+    approval: args.options["approval"],
   });
   process.stdout.write(JSON.stringify(report, null, 2) + "\n");
   return EXIT_OK;

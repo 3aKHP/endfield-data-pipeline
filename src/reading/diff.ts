@@ -87,6 +87,59 @@ export interface DiffReport {
   resources: SetDiff;
   levels: { baseline: unknown; candidate: unknown };
   scopes: Array<{ id: string; baseline: ScopeStat | null; candidate: ScopeStat | null; graphs: SetDiff }>;
+  /** Unattributed removals or count drops requiring human review or an exact approval. */
+  regressions: string[];
+}
+
+/** Deterministic list of removals/drops across languages, domains, sources, and keyed tables. */
+export function computeRegressions(report: Omit<DiffReport, "regressions">): string[] {
+  const out: string[] = [];
+  for (const w of report.words) {
+    if (w.candidate < w.baseline) {
+      out.push(`words ${w.lang} dropped: ${w.baseline} → ${w.candidate}`);
+    }
+    if (w.removed > 0) {
+      out.push(`words ${w.lang} removed keys: ${w.removed}`);
+    }
+  }
+  for (const [kind, counts] of Object.entries(report.origins.byKind)) {
+    if (counts.candidate < counts.baseline) {
+      out.push(`origin ${kind} dropped: ${counts.baseline} → ${counts.candidate}`);
+    }
+  }
+  if (report.origins.sources.counts.removed > 0) {
+    const sampleIds = report.origins.sources.removed.slice(0, 5).join(",");
+    out.push(
+      `origin sources removed (${report.origins.sources.counts.removed}): ${sampleIds}`,
+    );
+  }
+  for (const table of ["missions", "sns", "graph", "tracks", "resources"] as const) {
+    const d = report[table];
+    if (d.counts.removed > 0) {
+      const sampleIds = d.removed.slice(0, 5).join(",");
+      out.push(`${table} removed (${d.counts.removed}): ${sampleIds}`);
+    }
+  }
+  if (report.links.candidate < report.links.baseline) {
+    out.push(`links dropped: ${report.links.baseline} → ${report.links.candidate}`);
+  }
+  const baseLevels = report.levels.baseline as { evidence?: number; flows?: number } | null;
+  const candLevels = report.levels.candidate as { evidence?: number; flows?: number } | null;
+  if (baseLevels && candLevels) {
+    const baseEv = baseLevels.evidence ?? 0;
+    const candEv = candLevels.evidence ?? 0;
+    const baseFl = baseLevels.flows ?? 0;
+    const candFl = candLevels.flows ?? 0;
+    if (candEv < baseEv) {
+      out.push(`levels evidence dropped: ${baseEv} → ${candEv}`);
+    }
+    if (candFl < baseFl) {
+      out.push(`levels flows dropped: ${baseFl} → ${candFl}`);
+    }
+  } else if (baseLevels && !candLevels) {
+    out.push("levels resource disappeared");
+  }
+  return out;
 }
 
 type Schema = "base" | "main";
@@ -262,7 +315,7 @@ export async function diffReading(options: DiffOptions): Promise<DiffReport> {
       list("select distinct src from base.origin where src not in (select src from main.origin) order by src"),
       [],
     );
-    return {
+    const body: Omit<DiffReport, "regressions"> = {
       schema: "efdp-reading-diff/1",
       comparedAt: new Date().toISOString(),
       candidate: describe(options.candidate, candidate.manifest),
@@ -285,6 +338,7 @@ export async function diffReading(options: DiffOptions): Promise<DiffReport> {
         graphs: scopeGraphs(database, id),
       })),
     };
+    return { ...body, regressions: computeRegressions(body) };
   } finally {
     db?.close();
     rmSync(work, { recursive: true, force: true });

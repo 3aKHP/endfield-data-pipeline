@@ -57,7 +57,7 @@ env:
   # publication. The gate validates the ref and refuses anything that is not a
   # full commit SHA, so a branch-like value can never check out a moving
   # target. Raise it to a newer reviewed commit together with a manual dry run.
-  READING_MCP_REF: "3437f4cb544e59337be9bdb177578d1b58786b86"
+  READING_MCP_REF: "c12df172451d3bda641691e0ddde379e5e410ae4"
 
 jobs:
   build:
@@ -149,10 +149,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: reading-candidate
-          # The report sits beside the package, where `publish` expects it.
+          # The build and diff reports sit beside the package, where `publish` expects them.
           path: |
             ${{ runner.temp }}/reading
             ${{ runner.temp }}/reading.report.json
+            ${{ runner.temp }}/reading.diff.json
           retention-days: 14
           if-no-files-found: error
 
@@ -214,7 +215,7 @@ jobs:
         run: |
           set -euo pipefail
           cd ts
-          bun run accept:reading -- "$RUNNER_TEMP/candidate/reading" | tee "$RUNNER_TEMP/acceptance.json"
+          bun run accept:reading -- "$RUNNER_TEMP/candidate/reading" --strict-baseline | tee "$RUNNER_TEMP/acceptance.json"
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -274,6 +275,11 @@ jobs:
           name: reading-candidate
           path: ${{ runner.temp }}/candidate
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: reading-acceptance
+          path: ${{ runner.temp }}/acceptance
+
       - name: Publish the gated candidate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -281,7 +287,14 @@ jobs:
           REVISION: ${{ inputs.revision }}
         run: |
           set -euo pipefail
-          args=(--dir "$RUNNER_TEMP/candidate/reading" --execute)
+          args=(
+            --dir "$RUNNER_TEMP/candidate/reading"
+            --acceptance "$RUNNER_TEMP/acceptance/acceptance.json"
+            --execute
+          )
+          if [ -f "$RUNNER_TEMP/candidate/reading.diff.json" ]; then
+            args+=(--diff "$RUNNER_TEMP/candidate/reading.diff.json")
+          fi
           if [ "$REGISTER" = "true" ]; then args+=(--register-baseline); fi
           if [ -n "$REVISION" ]; then args+=(--revision "$REVISION"); fi
           bun run efdp reading publish "${args[@]}"

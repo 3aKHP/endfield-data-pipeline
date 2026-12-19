@@ -1,6 +1,6 @@
 {
   "name": "endfield-data-pipeline",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Automated data extraction, validation, and packaging pipeline for Arknights: Endfield (CN): game tables and text snapshots",
   "type": "module",
   "private": true,
