@@ -448,22 +448,46 @@ function verifyDiffBinding(
     throw new Error(`diff report ${diffPath} contains malformed regression entry`);
   }
   const reported = diff.regressions as string[];
-  // Recompute deterministically from the structured diff payload when present
-  // so a truncated/edited `regressions: []` cannot bypass the gate.
-  let computed: string[] = [];
-  if (
-    "words" in diff &&
-    "origins" in diff &&
-    "missions" in diff &&
-    "links" in diff &&
-    "sns" in diff &&
-    "graph" in diff &&
-    "tracks" in diff &&
-    "resources" in diff &&
-    "levels" in diff
-  ) {
-    computed = computeRegressions(diff as unknown as Omit<DiffReport, "regressions">);
+  // Fail closed unless all structured diff sections are present so a stripped
+  // diff report cannot bypass deterministic regression recomputation.
+  const requiredSections = [
+    "words",
+    "origins",
+    "missions",
+    "links",
+    "sns",
+    "graph",
+    "tracks",
+    "resources",
+    "levels",
+  ] as const;
+  const missingSections = requiredSections.filter((k) => !(k in diff));
+  if (missingSections.length > 0) {
+    throw new Error(
+      `diff report ${diffPath} is missing structured section(s): ${missingSections.join(", ")}`,
+    );
   }
+  const words = (diff as { words?: unknown }).words;
+  if (
+    !Array.isArray(words) ||
+    words.some((w) => {
+      if (!w || typeof w !== "object") return true;
+      const entry = w as { lang?: unknown; blanked?: unknown; blankedKeys?: unknown };
+      return (
+        typeof entry.lang !== "string" ||
+        typeof entry.blanked !== "number" ||
+        !Number.isInteger(entry.blanked) ||
+        entry.blanked < 0 ||
+        !Array.isArray(entry.blankedKeys) ||
+        entry.blankedKeys.some((k) => typeof k !== "string")
+      );
+    })
+  ) {
+    throw new Error(
+      `diff report ${diffPath} has malformed words section (blanked/blankedKeys required)`,
+    );
+  }
+  const computed = computeRegressions(diff as unknown as Omit<DiffReport, "regressions">);
   const regressions = [...new Set([...reported, ...computed])];
   if (regressions.length === 0) return;
   if (!approvalPath) {

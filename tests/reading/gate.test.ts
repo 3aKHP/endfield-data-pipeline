@@ -80,7 +80,7 @@ describe("cross-generation regression gate", () => {
 
   test("computeRegressions catches words, missions, links, and levels drops", () => {
     const base = emptyDiff("1".repeat(64), "3".repeat(64));
-    base.words = [{ lang: "CN", baseline: 100, candidate: 99, added: 0, removed: 1, changed: 0 }];
+    base.words = [{ lang: "CN", baseline: 100, candidate: 99, added: 0, removed: 1, changed: 0, blanked: 0, blankedKeys: [] }];
     base.missions = { counts: { added: 0, removed: 1, changed: 0 }, added: [], removed: ["m_old"], changed: [] };
     base.links = { baseline: 5, candidate: 4 };
     base.levels = { baseline: { evidence: 10, flows: 2 }, candidate: { evidence: 8, flows: 2 } };
@@ -90,6 +90,15 @@ describe("cross-generation regression gate", () => {
     expect(regs.some((r) => r.includes("missions removed (1): m_old"))).toBe(true);
     expect(regs.some((r) => r.includes("links dropped"))).toBe(true);
     expect(regs.some((r) => r.includes("levels evidence dropped"))).toBe(true);
+  });
+
+  test("computeRegressions catches blanked text bodies even when key and row counts match", () => {
+    const base = emptyDiff("1".repeat(64), "3".repeat(64));
+    base.words = [
+      { lang: "CN", baseline: 100, candidate: 100, added: 0, removed: 0, changed: 0, blanked: 0, blankedKeys: [] },
+      { lang: "EN", baseline: 100, candidate: 100, added: 0, removed: 0, changed: 1, blanked: 1, blankedKeys: ["t_dlg_1"] },
+    ];
+    expect(computeRegressions(base)).toEqual(["words EN blanked (1): t_dlg_1"]);
   });
 
   test("judgePublication refuses --register-baseline once a baseline exists", () => {
@@ -400,6 +409,72 @@ describe("cross-generation regression gate", () => {
           baseline,
         }),
       ).rejects.toThrow("ok !== true");
+
+      // 15. Stripped diff missing a structured section fails closed.
+      const strippedDiff = join(work, "diff-stripped.json");
+      const { levels: _omitted, ...withoutLevels } = emptyDiff(
+        newest.manifest.snapshot,
+        manifest.snapshot,
+        [],
+      );
+      writeJson(strippedDiff, withoutLevels);
+      await expect(
+        publishReading({
+          dir: pkgDir,
+          repo: "example/none",
+          execute: false,
+          registerBaseline: false,
+          report: reportPath,
+          acceptanceReport: acceptPath,
+          diffReport: strippedDiff,
+          baseline,
+        }),
+      ).rejects.toThrow("missing structured section(s): levels");
+
+      // 16. Diff words entry missing blanked/blankedKeys fails closed.
+      const oldWordsDiff = join(work, "diff-old-words.json");
+      const oldWordsBody = emptyDiff(newest.manifest.snapshot, manifest.snapshot, []);
+      (oldWordsBody.words as unknown[]).push({
+        lang: "EN",
+        baseline: 10,
+        candidate: 10,
+        added: 0,
+        removed: 0,
+        changed: 1,
+      });
+      writeJson(oldWordsDiff, oldWordsBody);
+      await expect(
+        publishReading({
+          dir: pkgDir,
+          repo: "example/none",
+          execute: false,
+          registerBaseline: false,
+          report: reportPath,
+          acceptanceReport: acceptPath,
+          diffReport: oldWordsDiff,
+          baseline,
+        }),
+      ).rejects.toThrow("malformed words section");
+
+      // 17. Tampered regressions: [] cannot bypass blanked text detection.
+      const blankedDiff = join(work, "diff-blanked.json");
+      const blankedBody = emptyDiff(newest.manifest.snapshot, manifest.snapshot, []);
+      blankedBody.words = [
+        { lang: "EN", baseline: 10, candidate: 10, added: 0, removed: 0, changed: 1, blanked: 1, blankedKeys: ["t_en_1"] },
+      ];
+      writeJson(blankedDiff, blankedBody);
+      await expect(
+        publishReading({
+          dir: pkgDir,
+          repo: "example/none",
+          execute: false,
+          registerBaseline: false,
+          report: reportPath,
+          acceptanceReport: acceptPath,
+          diffReport: blankedDiff,
+          baseline,
+        }),
+      ).rejects.toThrow("words EN blanked (1): t_en_1");
     } finally {
       rmSync(work, { recursive: true, force: true });
     }

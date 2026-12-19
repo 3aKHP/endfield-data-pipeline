@@ -74,6 +74,10 @@ export interface DiffReport {
     added: number;
     removed: number;
     changed: number;
+    /** Entries whose body went from non-blank in baseline to NULL/blank in candidate. */
+    blanked: number;
+    /** Bounded sample of blanked keys (identifiers only; no text bodies). */
+    blankedKeys: string[];
   }>;
   origins: {
     byKind: Record<string, { baseline: number; candidate: number }>;
@@ -100,6 +104,14 @@ export function computeRegressions(report: Omit<DiffReport, "regressions">): str
     }
     if (w.removed > 0) {
       out.push(`words ${w.lang} removed keys: ${w.removed}`);
+    }
+    if (w.blanked > 0) {
+      const sampleIds = w.blankedKeys.slice(0, 5).join(",");
+      out.push(
+        sampleIds
+          ? `words ${w.lang} blanked (${w.blanked}): ${sampleIds}`
+          : `words ${w.lang} blanked: ${w.blanked}`,
+      );
     }
   }
   for (const [kind, counts] of Object.entries(report.origins.byKind)) {
@@ -271,8 +283,9 @@ export async function diffReading(options: DiffOptions): Promise<DiffReport> {
       .run(materialize(baseline.dir, work, "baseline.sqlite"));
     const one = (sql: string, ...params: string[]): number =>
       (database.query(sql).get(...params) as { n: number }).n;
-    const list = (sql: string): string[] =>
-      (database.query(sql).all() as Array<Record<string, string>>).map((r) => Object.values(r)[0]!);
+    const list = (sql: string, ...params: string[]): string[] =>
+      (database.query(sql).all(...params) as Array<Record<string, string>>).map((r) => Object.values(r)[0]!);
+    const BLANK_CHARS = " \t\r\n\v\f\u00a0\u3000";
 
     const tables: DiffReport["tables"] = {};
     for (const table of [...READING_COUNT_TABLES, "links"]) {
@@ -282,26 +295,38 @@ export async function diffReading(options: DiffOptions): Promise<DiffReport> {
       };
     }
     const words = list("select lang from main.words union select lang from base.words order by lang").map(
-      (lang) => ({
-        lang,
-        baseline: one("select count(*) n from base.words where lang=?", lang),
-        candidate: one("select count(*) n from main.words where lang=?", lang),
-        added: one(
-          "select count(*) n from main.words y where y.lang=? and not exists " +
-            "(select 1 from base.words x where x.lang=y.lang and x.k=y.k)",
+      (lang) => {
+        const blankedKeys = list(
+          "select x.k from base.words x join main.words y on y.lang=x.lang and y.k=x.k " +
+            "where x.lang=? and trim(coalesce(x.body, ''), ?) <> '' and trim(coalesce(y.body, ''), ?) = '' " +
+            "order by x.k",
           lang,
-        ),
-        removed: one(
-          "select count(*) n from base.words x where x.lang=? and not exists " +
-            "(select 1 from main.words y where y.lang=x.lang and y.k=x.k)",
+          BLANK_CHARS,
+          BLANK_CHARS,
+        );
+        return {
           lang,
-        ),
-        changed: one(
-          "select count(*) n from base.words x join main.words y on y.lang=x.lang and y.k=x.k " +
-            "where x.lang=? and y.body is not x.body",
-          lang,
-        ),
-      }),
+          baseline: one("select count(*) n from base.words where lang=?", lang),
+          candidate: one("select count(*) n from main.words where lang=?", lang),
+          added: one(
+            "select count(*) n from main.words y where y.lang=? and not exists " +
+              "(select 1 from base.words x where x.lang=y.lang and x.k=y.k)",
+            lang,
+          ),
+          removed: one(
+            "select count(*) n from base.words x where x.lang=? and not exists " +
+              "(select 1 from main.words y where y.lang=x.lang and y.k=x.k)",
+            lang,
+          ),
+          changed: one(
+            "select count(*) n from base.words x join main.words y on y.lang=x.lang and y.k=x.k " +
+              "where x.lang=? and y.body is not x.body",
+            lang,
+          ),
+          blanked: blankedKeys.length,
+          blankedKeys: blankedKeys.slice(0, LIST_LIMIT),
+        };
+      },
     );
     const byKind: DiffReport["origins"]["byKind"] = {};
     for (const kind of list("select kind from main.origin union select kind from base.origin order by kind")) {
