@@ -17,11 +17,13 @@ name: Reading Pipeline
 #   publish  draft, anonymous verification while still a prerelease, then a
 #            regular release that is never Latest.
 #
-# Scheduled runs only check, build, gate and upload reports (2026-12-19).
-# Automatic promotion is disabled: publish runs only on an explicit
-# workflow_dispatch from refs/heads/main with dry_run set to false, mcp_ref
-# left empty (strictly pinned to READING_MCP_REF), and after both build and
-# gate succeed.
+# Scheduled runs check, build, gate and automatically publish clean new-version
+# candidates on refs/heads/main when a published baseline already exists and
+# both consumer (`accept:reading --strict-baseline`) and producer (`diff`)
+# gates pass with zero regressions or waivers. Same-version drift (exit 2),
+# regression/decrease failures, and cold-start baseline registration never
+# auto-publish; they stop for maintainer review and manual workflow_dispatch
+# (`dry_run: false`, with `revision`, `approval_file`, or `register_baseline`).
 on:
   schedule:
     # Every six hours, offset from the tables pipeline's slot. An unchanged
@@ -46,7 +48,7 @@ on:
         type: string
         default: ""
       mcp_ref:
-        description: "Dry-run only: alternate Endfield-MCP 40-hex commit SHA; MUST be empty when dry_run is false"
+        description: "Dry-run only: alternate Endfield-MCP 40-hex commit SHA; MUST be empty when dry_run is false (production uses vars.READING_MCP_REF or workflow default)"
         type: string
         default: ""
 
@@ -59,12 +61,16 @@ concurrency:
 
 env:
   EFDP_REPO: ${{ github.repository }}
-  # Reviewed Endfield-MCP commit (a full 40-hex SHA) used by scheduled runs and
-  # REQUIRED for all production publishes (dry_run=false). The gate validates
-  # the ref and refuses anything that is not a full commit SHA, so a branch-like
-  # value can never check out a moving target.
-  # Note: bump this SHA to the merged EndField-MCP commit emitting strictBaseline,
-  # baselineDatabaseSha256, and approvalSha256 before using approval_file in production.
+  # Default reviewed Endfield-MCP commit (a full 40-hex SHA). Trust boundary
+  # (matching akdp's PRTS_DATA_COMPILER_REF): modifying the GitHub Repository
+  # Variable `READING_MCP_REF` requires maintainer repository write access and
+  # is treated as explicit maintainer approval of that pinned 40-hex SHA without
+  # editing this workflow file. Scheduled runs and production publishes
+  # (dry_run=false) strictly use `vars.READING_MCP_REF || env.READING_MCP_REF`
+  # and forbid `inputs.mcp_ref`.
+  # Note: bump this default (or set vars.READING_MCP_REF) to the merged
+  # EndField-MCP commit emitting strictBaseline, baselineDatabaseSha256, and
+  # approvalSha256 before using approval_file in production.
   READING_MCP_REF: "a95bc9da4be7ea5c6eb829ca30ae3a15a2351780"
 
 jobs:
@@ -85,20 +91,27 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           DRY_RUN_RAW: ${{ github.event.inputs.dry_run }}
+          VAR_MCP_REF: ${{ vars.READING_MCP_REF }}
+          DEFAULT_MCP_REF: ${{ env.READING_MCP_REF }}
           MCP_REF: ${{ inputs.mcp_ref }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DRY_RUN_RAW" = "false" ] && [ -n "$MCP_REF" ]; then
-            echo "::error::mcp_ref override is only permitted when dry_run is true; production publish must use the reviewed READING_MCP_REF."
+          trusted_ref="${VAR_MCP_REF:-${DEFAULT_MCP_REF:-}}"
+          if [ -z "$trusted_ref" ]; then
+            echo "::error::No Endfield-MCP gate ref. Set Repository Variable READING_MCP_REF or workflow default to a reviewed full 40-hex commit SHA."
             exit 1
           fi
-          ref="${MCP_REF:-${READING_MCP_REF:-}}"
-          if [ -z "$ref" ]; then
-            echo "::error::No Endfield-MCP gate ref. Set READING_MCP_REF in this workflow to a reviewed full 40-hex commit SHA."
+          if [[ "$trusted_ref" == *$'\n'* || "$trusted_ref" == *$'\r'* || ! "$trusted_ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Trusted READING_MCP_REF must be a single-line lowercase 40-hex commit SHA."
             exit 1
           fi
+          if { [ "$EVENT_NAME" = "schedule" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DRY_RUN_RAW" = "false" ]; }; } && [ -n "$MCP_REF" ]; then
+            echo "::error::mcp_ref override is only permitted when dry_run is true; production publish must use trusted READING_MCP_REF."
+            exit 1
+          fi
+          ref="${MCP_REF:-$trusted_ref}"
           if [[ "$ref" == *$'\n'* || "$ref" == *$'\r'* || ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::The Endfield-MCP gate ref must be a single-line 40-hex commit SHA, got: $ref"
+            echo "::error::The Endfield-MCP gate ref must be a single-line lowercase 40-hex commit SHA."
             exit 1
           fi
 
@@ -116,7 +129,7 @@ jobs:
             exit 0
           fi
           if [[ "$APPROVAL_FILE" == *$'\n'* || "$APPROVAL_FILE" == *$'\r'* || ! "$APPROVAL_FILE" =~ ^[A-Za-z0-9._-]+\.json$ || "$APPROVAL_FILE" == *".."* ]]; then
-            echo "::error::approval_file must be a single-line plain .json filename under approvals/reading/, got: $APPROVAL_FILE"
+            echo "::error::approval_file must be a single-line plain .json filename under approvals/reading/."
             exit 1
           fi
           src="approvals/reading/$APPROVAL_FILE"
@@ -161,7 +174,7 @@ jobs:
           args=(--out "$RUNNER_TEMP/reading" --report "$RUNNER_TEMP/run.json")
           if [ -n "$REVISION" ]; then
             if [[ "$REVISION" == *$'\n'* || "$REVISION" == *$'\r'* || ! "$REVISION" =~ ^[1-9][0-9]*$ ]] || [ "${#REVISION}" -gt 16 ] || (( 10#$REVISION > 9007199254740991 )); then
-              echo "::error::revision must be a positive safe integer, got: $REVISION"
+              echo "::error::revision must be a positive safe integer."
               exit 1
             fi
             args+=("--revision=$REVISION")
@@ -243,20 +256,27 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           DRY_RUN_RAW: ${{ github.event.inputs.dry_run }}
+          VAR_MCP_REF: ${{ vars.READING_MCP_REF }}
+          DEFAULT_MCP_REF: ${{ env.READING_MCP_REF }}
           MCP_REF: ${{ inputs.mcp_ref }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DRY_RUN_RAW" = "false" ] && [ -n "$MCP_REF" ]; then
-            echo "::error::mcp_ref override is only permitted when dry_run is true; production publish must use the reviewed READING_MCP_REF."
+          trusted_ref="${VAR_MCP_REF:-${DEFAULT_MCP_REF:-}}"
+          if [ -z "$trusted_ref" ]; then
+            echo "::error::No Endfield-MCP gate ref. Set Repository Variable READING_MCP_REF or workflow default to a reviewed full 40-hex commit SHA."
             exit 1
           fi
-          ref="${MCP_REF:-${READING_MCP_REF:-}}"
-          if [ -z "$ref" ]; then
-            echo "::error::No Endfield-MCP gate ref. Set READING_MCP_REF in this workflow to a reviewed full 40-hex commit SHA."
+          if [[ "$trusted_ref" == *$'\n'* || "$trusted_ref" == *$'\r'* || ! "$trusted_ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Trusted READING_MCP_REF must be a single-line lowercase 40-hex commit SHA."
             exit 1
           fi
+          if { [ "$EVENT_NAME" = "schedule" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DRY_RUN_RAW" = "false" ]; }; } && [ -n "$MCP_REF" ]; then
+            echo "::error::mcp_ref override is only permitted when dry_run is true; production publish must use trusted READING_MCP_REF."
+            exit 1
+          fi
+          ref="${MCP_REF:-$trusted_ref}"
           if [[ "$ref" == *$'\n'* || "$ref" == *$'\r'* || ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::The Endfield-MCP gate ref must be a single-line 40-hex commit SHA, got: $ref"
+            echo "::error::The Endfield-MCP gate ref must be a single-line lowercase 40-hex commit SHA."
             exit 1
           fi
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
@@ -392,7 +412,7 @@ jobs:
           if [ "$REGISTER" = "true" ]; then args+=(--register-baseline); fi
           if [ -n "$REVISION" ]; then
             if [[ "$REVISION" == *$'\n'* || "$REVISION" == *$'\r'* || ! "$REVISION" =~ ^[1-9][0-9]*$ ]] || [ "${#REVISION}" -gt 16 ] || (( 10#$REVISION > 9007199254740991 )); then
-              echo "::error::revision must be a positive safe integer, got: $REVISION"
+              echo "::error::revision must be a positive safe integer."
               exit 1
             fi
             args+=("--revision=$REVISION")
@@ -403,40 +423,64 @@ jobs:
     name: Publish
     needs: [build, gate]
     if: >-
-      github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
+      needs.build.result == 'success' &&
+      needs.build.outputs.status == 'built' &&
+      needs.gate.result == 'success' &&
+      ((github.event_name == 'schedule' && needs.build.outputs.baseline_tag != '') ||
+      (github.event_name == 'workflow_dispatch' &&
       github.event.inputs.dry_run == 'false' &&
       inputs.dry_run == false &&
       github.event.inputs.mcp_ref == '' &&
-      inputs.mcp_ref == '' &&
-      needs.build.result == 'success' &&
-      needs.build.outputs.status == 'built' &&
-      needs.gate.result == 'success'
+      inputs.mcp_ref == ''))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
     steps:
-      - name: Verify explicit publish authorization
+      - name: Verify publish authorization
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
           DRY_RUN_RAW: ${{ github.event.inputs.dry_run }}
           MCP_REF_RAW: ${{ github.event.inputs.mcp_ref }}
+          VAR_MCP_REF: ${{ vars.READING_MCP_REF }}
+          DEFAULT_MCP_REF: ${{ env.READING_MCP_REF }}
           GATE_MCP_REF: ${{ needs.gate.outputs.mcp_ref }}
           BUILD_RESULT: ${{ needs.build.result }}
           BUILD_STATUS: ${{ needs.build.outputs.status }}
+          BASELINE_TAG: ${{ needs.build.outputs.baseline_tag }}
           GATE_RESULT: ${{ needs.gate.result }}
+          REGISTER: ${{ inputs.register_baseline }}
+          REVISION: ${{ inputs.revision }}
+          APPROVAL_FILE: ${{ inputs.approval_file }}
+          APPROVAL_SHA256: ${{ needs.build.outputs.approval_sha256 }}
         run: |
           set -euo pipefail
-          test "$EVENT_NAME" = "workflow_dispatch"
           test "$REF" = "refs/heads/main"
-          test "$DRY_RUN_RAW" = "false"
-          test -z "$MCP_REF_RAW"
-          test "$GATE_MCP_REF" = "$READING_MCP_REF"
           test "$BUILD_RESULT" = "success"
           test "$BUILD_STATUS" = "built"
           test "$GATE_RESULT" = "success"
+          trusted_ref="${VAR_MCP_REF:-${DEFAULT_MCP_REF:-}}"
+          if [ -z "$trusted_ref" ] || [[ "$trusted_ref" == *$'\n'* || "$trusted_ref" == *$'\r'* || ! "$trusted_ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Trusted READING_MCP_REF must be a single-line lowercase 40-hex commit SHA."
+            exit 1
+          fi
+          test "$GATE_MCP_REF" = "$trusted_ref"
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            test -n "$BASELINE_TAG"
+            test -z "$MCP_REF_RAW"
+            test -z "$REVISION"
+            test -z "$APPROVAL_FILE"
+            test -z "$APPROVAL_SHA256"
+            test "$REGISTER" != "true"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            test "$DRY_RUN_RAW" = "false"
+            test -z "$MCP_REF_RAW"
+          else
+            echo "::error::Unexpected event for publish: $EVENT_NAME"
+            exit 1
+          fi
 
       - uses: actions/checkout@v4
         with:
@@ -463,6 +507,7 @@ jobs:
       - name: Publish the gated candidate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASELINE_TAG: ${{ needs.build.outputs.baseline_tag }}
           REGISTER: ${{ inputs.register_baseline }}
           REVISION: ${{ inputs.revision }}
           APPROVAL_FILE: ${{ inputs.approval_file }}
@@ -474,12 +519,15 @@ jobs:
             --acceptance "$RUNNER_TEMP/acceptance/acceptance.json"
             --execute
           )
-          if [ -f "$RUNNER_TEMP/candidate/reading.diff.json" ]; then
+          if [ -n "$BASELINE_TAG" ]; then
+            test -f "$RUNNER_TEMP/candidate/reading.diff.json"
+            args+=(--diff "$RUNNER_TEMP/candidate/reading.diff.json")
+          elif [ -f "$RUNNER_TEMP/candidate/reading.diff.json" ]; then
             args+=(--diff "$RUNNER_TEMP/candidate/reading.diff.json")
           fi
           if [ -n "$APPROVAL_FILE" ]; then
             if [[ "$APPROVAL_FILE" == *$'\n'* || "$APPROVAL_FILE" == *$'\r'* || ! "$APPROVAL_FILE" =~ ^[A-Za-z0-9._-]+\.json$ || "$APPROVAL_FILE" == *".."* ]]; then
-              echo "::error::Invalid approval_file name: $APPROVAL_FILE"
+              echo "::error::Invalid approval_file name."
               exit 1
             fi
             approval_path="approvals/reading/$APPROVAL_FILE"
@@ -495,7 +543,7 @@ jobs:
           if [ "$REGISTER" = "true" ]; then args+=(--register-baseline); fi
           if [ -n "$REVISION" ]; then
             if [[ "$REVISION" == *$'\n'* || "$REVISION" == *$'\r'* || ! "$REVISION" =~ ^[1-9][0-9]*$ ]] || [ "${#REVISION}" -gt 16 ] || (( 10#$REVISION > 9007199254740991 )); then
-              echo "::error::revision must be a positive safe integer, got: $REVISION"
+              echo "::error::revision must be a positive safe integer."
               exit 1
             fi
             args+=("--revision=$REVISION")

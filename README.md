@@ -77,8 +77,8 @@ EFDP_VFS_KEY="<64-char-hex>" bun run efdp --workdir work --no-baseline run
 ## 自动化（GitHub Actions）
 
 - `.github/workflows/ci.yml`：每次 push / PR 自动执行 `typecheck` 与 `bun test`。
-- `.github/workflows/data-pipeline.yml`：每 2 小时自动巡检，有新 `res_version` 时自动解包、校验并发布 Release。需配置 Repository Secret：`EFDP_VFS_KEY`。
-- `.github/workflows/reading-pipeline.yml`：文本快照。每 6 小时定时巡检（`47 */6 * * *`），执行 check、build、消费端门禁与只读生产端差异/审批门禁并上传报告，**定时任务永不自动发布**。正式发布仅允许在 `refs/heads/main` 上通过手动 `workflow_dispatch` 显式设置 `dry_run=false` 且保持 `mcp_ref` 为空（严格锁定工作流中已审核的 `READING_MCP_REF` 40 位提交 SHA），并在 `build` 与 `gate` 均通过后执行；`mcp_ref` 覆盖仅限 `dry_run=true` 试验。已有已发布基线时，`gate` 动态下载上一代 Release 用同一受审 `EndField-MCP` 提交生成当轮基线再执行 `--strict-baseline` 对比（支持 `r1 → r2 → r3` 连续演进），如需放行合法上游删改可通过 PR 在 `approvals/reading/` 新增审批文件并以 `approval_file` 传入，确认同版本再发布则传入更高的 `revision`。需配置 Repository Secret：`EFDP_VFS_KEY` 和 `EFDP_BUNDLE`（容器参数文件的内容）。
+- `.github/workflows/reading-pipeline.yml`：文本快照主通道（对标 `akdp` 无人值守模式）。每 6 小时定时巡检（`47 */6 * * *`）：上游未变时短路；检测到新 `res_version` 且消费端验收（`accept:reading --strict-baseline`）与生产端差异门禁均零回归通过时，**自动发布**新的 `reading-<res>-r1` Release。若触发同版本漂移（`build` 退出码 2）、内容减少/回归（`gate` 失败）或首次冷启动无基线，则自动停止并保留报告，待维护者核查后通过 `workflow_dispatch`（`dry_run=false`，按需传入 `revision`、`approval_file` 或 `register_baseline`）手动放行。消费端门禁提交默认取工作流内 `READING_MCP_REF`，亦可在 GitHub Repository Variables 中设置 `READING_MCP_REF`（完整 40 位提交 SHA；信任边界同 `akdp` 的 `PRTS_DATA_COMPILER_REF`，仓库变量修改权等同于维护者批准）直接切换而无需修改工作流文件；`mcp_ref` 输入参数仅限 `dry_run=true` 试验。使用 `approval_file` 放行前，须确保生效的 `READING_MCP_REF` 已指向输出 `strictBaseline`、`baselineDatabaseSha256`、`approvalSha256` 的新版 `EndField-MCP` 提交（`v0.5.2` 之后的合入提交）。已有已发布基线时，`gate` 动态下载上一代 Release 生成当轮基线（支持 `r1 → r2 → r3` 连续演进）。需配置 Repository Secret：`EFDP_VFS_KEY` 和 `EFDP_BUNDLE`（容器参数文件的内容）。
+- `.github/workflows/data-pipeline.yml`：历史逐表 JSON 通道（`data-*` Release）。`EndField-MCP 0.5+` 已切换至 `reading-*` 文本快照，因此本工作流已停用定时巡检，仅保留手动 `workflow_dispatch` 按需触发。本仓库的 GitHub Releases 专用于数据分发，不再另行发布代码版本 `v*` Release。
 
 ## 致谢
 

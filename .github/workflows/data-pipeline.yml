@@ -1,8 +1,9 @@
 name: Data Pipeline
 
+# Legacy per-table JSON channel (`data-*` Releases). Endfield-MCP 0.5+ consumes
+# `reading-*` text snapshots via `reading-pipeline.yml`; scheduled runs are
+# paused here so this workflow runs only on explicit manual dispatch.
 on:
-  schedule:
-    - cron: "17 */2 * * *"
   workflow_dispatch:
     inputs:
       force:
