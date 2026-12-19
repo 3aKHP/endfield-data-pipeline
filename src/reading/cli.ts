@@ -225,11 +225,34 @@ async function run(args: Arguments): Promise<number> {
   const repo = resolveRepo(args, config);
   const stageDir = out ? stageDirectory(args, out) : undefined;
   try {
+    const explicitRevision =
+      args.options["revision"] !== undefined
+        ? positiveInteger(args, "revision", 1)
+        : null;
     // The check stages the catalogs and path maps where the build will resume from them.
     const checked = await checkReading(config, { repo, stageDir });
+    if (
+      checked.status === "update_available" &&
+      explicitRevision !== null &&
+      explicitRevision !== 1
+    ) {
+      throw new Error(
+        `new resource version must start at revision 1 (got --revision ${explicitRevision})`,
+      );
+    }
+    const confirmedDrift = checked.status === "drift" && explicitRevision !== null;
+    if (confirmedDrift) {
+      const baseRev = checked.baseline?.revision ?? 0;
+      if (!checked.baseline || explicitRevision <= baseRev) {
+        throw new Error(
+          `same-version republication requires --revision greater than baseline revision ${baseRev} (got ${explicitRevision})`,
+        );
+      }
+    }
     let built: BuildReport | null = null;
     let diffReport: DiffReport | null = null;
-    // A drift is built too, so the difference can be reported; it is never published from here.
+    // A drift is built too so the difference can be reported; only an explicit
+    // higher --revision confirms a same-version republication for gating.
     if (checked.status === "update_available" || checked.status === "drift") {
       if (!out) throw new Error(`${checked.status}: pass --out to build the candidate`);
       built = await buildReading({
@@ -238,7 +261,7 @@ async function run(args: Arguments): Promise<number> {
         key: config.key,
         payload: config.payload,
         producer: producerInfo(),
-        revision: positiveInteger(args, "revision", 1),
+        revision: explicitRevision ?? 1,
         stageDir,
         keepStage: args.options["keep-stage"],
       });
@@ -270,14 +293,20 @@ async function run(args: Arguments): Promise<number> {
       build: built ? summary(built) : null,
       drift: checked.status === "drift" ? diffSummary : null,
       diff: diffSummary,
+      confirmedDrift,
       runtime: { bun: Bun.version, peakRss: memory.stop() },
     };
-    // An available update leaves a candidate ready to gate; a drift leaves it for review.
-    const status = built ? (checked.status === "drift" ? "drift" : "built") : checked.status;
+    // An available update or confirmed higher-revision drift leaves a candidate
+    // ready to gate; an unconfirmed drift stops at EXIT_DRIFT for review.
+    const status = built
+      ? checked.status === "drift" && !confirmedDrift
+        ? "drift"
+        : "built"
+      : checked.status;
     const report = { status, ...combined };
     writeReport(args.options["report"], report);
     process.stdout.write(JSON.stringify(report, null, 2) + "\n");
-    return checked.status === "drift" ? EXIT_DRIFT : EXIT_OK;
+    return checked.status === "drift" && !confirmedDrift ? EXIT_DRIFT : EXIT_OK;
   } finally {
     memory.stop();
   }

@@ -206,11 +206,11 @@ export function compareResVersion(a: string, b: string): number | null {
   const x = rankResVersion(a);
   const y = rankResVersion(b);
   if (!x || !y) return null;
-  for (let i = 0; i < Math.max(x.length, y.length); i++) {
-    const diff = (x[i] ?? 0) - (y[i] ?? 0);
-    if (diff !== 0) return diff < 0 ? -1 : 1;
+  const shared = Math.min(x.length, y.length);
+  for (let i = 0; i < shared; i++) {
+    if (x[i]! !== y[i]!) return x[i]! < y[i]! ? -1 : 1;
   }
-  return 0;
+  return Math.sign(x.length - y.length);
 }
 
 export function readingTagFor(manifest: ReadingManifest): string {

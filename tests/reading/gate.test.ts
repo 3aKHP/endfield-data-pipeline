@@ -3,7 +3,12 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { READING_MANIFEST_NAME, readingTagFor } from "../../src/reading/contract.js";
+import {
+  READING_LANGUAGES,
+  READING_MANIFEST_NAME,
+  readingTagFor,
+  type ReadingManifest,
+} from "../../src/reading/contract.js";
 import { computeRegressions, type DiffReport } from "../../src/reading/diff.js";
 import { buildFixture } from "../../src/reading/fixture.js";
 import { judgePublication, publishReading } from "../../src/reading/publish.js";
@@ -33,25 +38,49 @@ function makeFakePublished(fixture: ReturnType<typeof buildFixture>, res: string
   };
 }
 
-function emptyDiff(baselineSnap: string, candidateSnap: string, regressions: string[] = []): DiffReport {
-  const side = (snapshot: string) => ({
+function emptyDiff(
+  baselineSnap: string,
+  candidateSnap: string,
+  regressions: string[] = [],
+  digests?: {
+    baselineDb?: string;
+    candidate?: Pick<ReadingManifest, "database" | "gzip" | "coverage">;
+  },
+): DiffReport {
+  const baseDb = digests?.baselineDb ?? "2".repeat(64);
+  const candDb = digests?.candidate?.database.sha256 ?? "3".repeat(64);
+  const candGz = digests?.candidate?.gzip.sha256 ?? "4".repeat(64);
+  const candCov = digests?.candidate?.coverage.sha256 ?? "5".repeat(64);
+  const side = (snapshot: string, databaseSha256: string, gzipSha256: string, coverageSha256: string) => ({
     source: snapshot.slice(0, 8),
     snapshot,
     res: "initial_1_main_1",
     revision: 1,
     rules: 2,
     selected: "a".repeat(64),
+    databaseSha256,
+    gzipSha256,
+    coverageSha256,
   });
   const set = { counts: { added: 0, removed: 0, changed: 0 }, added: [], removed: [], changed: [] };
   return {
     schema: "efdp-reading-diff/1",
     comparedAt: new Date().toISOString(),
-    candidate: side(candidateSnap),
-    baseline: side(baselineSnap),
+    candidate: side(candidateSnap, candDb, candGz, candCov),
+    baseline: side(baselineSnap, baseDb, "6".repeat(64), "7".repeat(64)),
     sameInputs: false,
-    tables: {},
-    words: [],
-    origins: { byKind: {}, sources: set },
+    tables: { script: { baseline: 1, candidate: 1 } },
+    words: READING_LANGUAGES.map((lang) => ({
+      lang,
+      baseline: 10,
+      candidate: 10,
+      added: 0,
+      removed: 0,
+      changed: 0,
+      blanked: 0,
+      blankedKeys: [],
+    })),
+    origins: { byKind: { dlg: { baseline: 1, candidate: 1 } }, sources: set },
     missions: set,
     links: { baseline: 1, candidate: 1 },
     sns: set,
@@ -59,6 +88,13 @@ function emptyDiff(baselineSnap: string, candidateSnap: string, regressions: str
     tracks: set,
     resources: set,
     levels: { baseline: { evidence: 1, flows: 1 }, candidate: { evidence: 1, flows: 1 } },
+    structural: {
+      originScenes: set,
+      originDanglingKeys: { baseline: 0, candidate: 0 },
+      originBlankedActors: 0,
+      linksRemoved: { count: 0, sample: [] },
+      contentDrops: [],
+    },
     scopes: [],
     regressions,
   };
@@ -135,6 +171,12 @@ describe("cross-generation regression gate", () => {
         skipped: [],
       };
 
+      const diffFor = (baseSnap: string, candSnap: string, regs: string[] = []) =>
+        emptyDiff(baseSnap, candSnap, regs, {
+          baselineDb: newest.manifest.database.sha256,
+          candidate: manifest,
+        });
+
       const validAcceptance = {
         ok: true,
         package: {
@@ -144,13 +186,18 @@ describe("cross-generation regression gate", () => {
           coverageSha256: manifest.coverage.sha256,
           manifestSha256,
         },
-        baseline: { baselineSnapshot: newest.manifest.snapshot },
+        baseline: {
+          strictBaseline: true,
+          baselineSnapshot: newest.manifest.snapshot,
+          baselineDatabaseSha256: newest.manifest.database.sha256,
+          approvalSha256: null as string | null,
+        },
       };
       const acceptPath = join(work, "acceptance.json");
       writeJson(acceptPath, validAcceptance);
 
       const cleanDiffPath = join(work, "diff-clean.json");
-      writeJson(cleanDiffPath, emptyDiff(newest.manifest.snapshot, manifest.snapshot, []));
+      writeJson(cleanDiffPath, diffFor(newest.manifest.snapshot, manifest.snapshot, []));
 
       // 1. Clean new version passes dry-run.
       const clean = await publishReading({
@@ -187,7 +234,7 @@ describe("cross-generation regression gate", () => {
 
       // 3. Stale baseline in diff report is blocked.
       const staleDiff = join(work, "diff-stale.json");
-      writeJson(staleDiff, emptyDiff("9".repeat(64), manifest.snapshot, []));
+      writeJson(staleDiff, diffFor("9".repeat(64), manifest.snapshot, []));
       await expect(
         publishReading({
           dir: pkgDir,
@@ -199,12 +246,12 @@ describe("cross-generation regression gate", () => {
           diffReport: staleDiff,
           baseline,
         }),
-      ).rejects.toThrow("does not match current baseline");
+      ).rejects.toThrow("baseline identity/digest mismatch");
 
       // 4. Unapproved diff regression is blocked.
       const regMsg = "origin sources removed (1): DialogTextTable/x";
       const regDiff = join(work, "diff-reg.json");
-      writeJson(regDiff, emptyDiff(newest.manifest.snapshot, manifest.snapshot, [regMsg]));
+      writeJson(regDiff, diffFor(newest.manifest.snapshot, manifest.snapshot, [regMsg]));
       await expect(
         publishReading({
           dir: pkgDir,
@@ -224,9 +271,15 @@ describe("cross-generation regression gate", () => {
         schema: "efdp-reading-approval/1",
         reason: "wildcard",
         baselineSnapshot: newest.manifest.snapshot,
+        baselineDatabaseSha256: newest.manifest.database.sha256,
         candidateSnapshot: manifest.snapshot,
         candidateDatabaseSha256: manifest.database.sha256,
         approvedChanges: ["*"],
+      });
+      const acceptWithWild = join(work, "acceptance-wild.json");
+      writeJson(acceptWithWild, {
+        ...validAcceptance,
+        baseline: { ...validAcceptance.baseline, approvalSha256: sha256(readFileSync(wildApproval)) },
       });
       await expect(
         publishReading({
@@ -235,7 +288,7 @@ describe("cross-generation regression gate", () => {
           execute: false,
           registerBaseline: false,
           report: reportPath,
-          acceptanceReport: acceptPath,
+          acceptanceReport: acceptWithWild,
           diffReport: regDiff,
           approval: wildApproval,
           baseline,
@@ -248,10 +301,47 @@ describe("cross-generation regression gate", () => {
         schema: "efdp-reading-approval/1",
         reason: "reused from another build",
         baselineSnapshot: newest.manifest.snapshot,
+        baselineDatabaseSha256: newest.manifest.database.sha256,
         candidateSnapshot: manifest.snapshot,
         candidateDatabaseSha256: "e".repeat(64),
         approvedChanges: [regMsg],
       });
+      const acceptWithWrong = join(work, "acceptance-wrong.json");
+      writeJson(acceptWithWrong, {
+        ...validAcceptance,
+        baseline: { ...validAcceptance.baseline, approvalSha256: sha256(readFileSync(wrongApproval)) },
+      });
+      await expect(
+        publishReading({
+          dir: pkgDir,
+          repo: "example/none",
+          execute: false,
+          registerBaseline: false,
+          report: reportPath,
+          acceptanceReport: acceptWithWrong,
+          diffReport: regDiff,
+          approval: wrongApproval,
+          baseline,
+        }),
+      ).rejects.toThrow("does not match the compared generation identities");
+
+      // 7. Exact bound approval allows only that regression when both gate & publish share the same approval hash.
+      const goodApproval = join(work, "approval-good.json");
+      writeJson(goodApproval, {
+        schema: "efdp-reading-approval/1",
+        reason: "verified official removal",
+        baselineSnapshot: newest.manifest.snapshot,
+        baselineDatabaseSha256: newest.manifest.database.sha256,
+        candidateSnapshot: manifest.snapshot,
+        candidateDatabaseSha256: manifest.database.sha256,
+        approvedChanges: [regMsg],
+      });
+      const acceptWithGood = join(work, "acceptance-good.json");
+      writeJson(acceptWithGood, {
+        ...validAcceptance,
+        baseline: { ...validAcceptance.baseline, approvalSha256: sha256(readFileSync(goodApproval)) },
+      });
+      // Passing --approval without matching approvalSha256 in acceptance MUST fail closed.
       await expect(
         publishReading({
           dir: pkgDir,
@@ -261,28 +351,18 @@ describe("cross-generation regression gate", () => {
           report: reportPath,
           acceptanceReport: acceptPath,
           diffReport: regDiff,
-          approval: wrongApproval,
+          approval: goodApproval,
           baseline,
         }),
-      ).rejects.toThrow("does not match the compared generation identities");
+      ).rejects.toThrow("approval digest does not match");
 
-      // 7. Exact bound approval allows only that regression.
-      const goodApproval = join(work, "approval-good.json");
-      writeJson(goodApproval, {
-        schema: "efdp-reading-approval/1",
-        reason: "verified official removal",
-        baselineSnapshot: newest.manifest.snapshot,
-        candidateSnapshot: manifest.snapshot,
-        candidateDatabaseSha256: manifest.database.sha256,
-        approvedChanges: [regMsg],
-      });
       const approved = await publishReading({
         dir: pkgDir,
         repo: "example/none",
         execute: false,
         registerBaseline: false,
         report: reportPath,
-        acceptanceReport: acceptPath,
+        acceptanceReport: acceptWithGood,
         diffReport: regDiff,
         approval: goodApproval,
         baseline,
@@ -318,7 +398,7 @@ describe("cross-generation regression gate", () => {
       // 10. Non-string entry in diff.regressions fails closed.
       const malformedDiff = join(work, "diff-malformed.json");
       writeJson(malformedDiff, {
-        ...emptyDiff(newest.manifest.snapshot, manifest.snapshot, []),
+        ...diffFor(newest.manifest.snapshot, manifest.snapshot, []),
         regressions: [{}],
       });
       await expect(
@@ -336,7 +416,7 @@ describe("cross-generation regression gate", () => {
 
       // 11. Tampered regressions: [] cannot bypass recomputation from structured diff.
       const tamperedDiff = join(work, "diff-tampered.json");
-      const tamperedBody = emptyDiff(newest.manifest.snapshot, manifest.snapshot, []);
+      const tamperedBody = diffFor(newest.manifest.snapshot, manifest.snapshot, []);
       tamperedBody.links = { baseline: 5, candidate: 3 };
       writeJson(tamperedDiff, tamperedBody);
       await expect(
@@ -375,7 +455,7 @@ describe("cross-generation regression gate", () => {
       const twoRegDiff = join(work, "diff-two-reg.json");
       writeJson(
         twoRegDiff,
-        emptyDiff(newest.manifest.snapshot, manifest.snapshot, [
+        diffFor(newest.manifest.snapshot, manifest.snapshot, [
           regMsg,
           "links dropped: 5 → 3",
         ]),
@@ -387,7 +467,7 @@ describe("cross-generation regression gate", () => {
           execute: false,
           registerBaseline: false,
           report: reportPath,
-          acceptanceReport: acceptPath,
+          acceptanceReport: acceptWithGood,
           diffReport: twoRegDiff,
           approval: goodApproval,
           baseline,
@@ -412,7 +492,7 @@ describe("cross-generation regression gate", () => {
 
       // 15. Stripped diff missing a structured section fails closed.
       const strippedDiff = join(work, "diff-stripped.json");
-      const { levels: _omitted, ...withoutLevels } = emptyDiff(
+      const { levels: _omitted, ...withoutLevels } = diffFor(
         newest.manifest.snapshot,
         manifest.snapshot,
         [],
@@ -433,15 +513,15 @@ describe("cross-generation regression gate", () => {
 
       // 16. Diff words entry missing blanked/blankedKeys fails closed.
       const oldWordsDiff = join(work, "diff-old-words.json");
-      const oldWordsBody = emptyDiff(newest.manifest.snapshot, manifest.snapshot, []);
-      (oldWordsBody.words as unknown[]).push({
+      const oldWordsBody = diffFor(newest.manifest.snapshot, manifest.snapshot, []);
+      (oldWordsBody.words as unknown[])[0] = {
         lang: "EN",
         baseline: 10,
         candidate: 10,
         added: 0,
         removed: 0,
         changed: 1,
-      });
+      };
       writeJson(oldWordsDiff, oldWordsBody);
       await expect(
         publishReading({
@@ -458,10 +538,11 @@ describe("cross-generation regression gate", () => {
 
       // 17. Tampered regressions: [] cannot bypass blanked text detection.
       const blankedDiff = join(work, "diff-blanked.json");
-      const blankedBody = emptyDiff(newest.manifest.snapshot, manifest.snapshot, []);
-      blankedBody.words = [
-        { lang: "EN", baseline: 10, candidate: 10, added: 0, removed: 0, changed: 1, blanked: 1, blankedKeys: ["t_en_1"] },
-      ];
+      const blankedBody = diffFor(newest.manifest.snapshot, manifest.snapshot, []);
+      const enEntry = blankedBody.words.find((w) => w.lang === "EN")!;
+      enEntry.changed = 1;
+      enEntry.blanked = 1;
+      enEntry.blankedKeys = ["t_en_1"];
       writeJson(blankedDiff, blankedBody);
       await expect(
         publishReading({
@@ -478,8 +559,8 @@ describe("cross-generation regression gate", () => {
 
       // 18. Partial words entry missing baseline/candidate/removed fails closed.
       const partialWordsDiff = join(work, "diff-partial-words.json");
-      const partialWordsBody = emptyDiff(newest.manifest.snapshot, manifest.snapshot, []);
-      (partialWordsBody.words as unknown[]).push({ lang: "EN", blanked: 0, blankedKeys: [] });
+      const partialWordsBody = diffFor(newest.manifest.snapshot, manifest.snapshot, []);
+      (partialWordsBody.words as unknown[])[0] = { lang: "EN", blanked: 0, blankedKeys: [] };
       writeJson(partialWordsDiff, partialWordsBody);
       await expect(
         publishReading({
@@ -496,7 +577,7 @@ describe("cross-generation regression gate", () => {
 
       // 19. Malformed links section fails closed.
       const badLinksDiff = join(work, "diff-bad-links.json");
-      const badLinksBody = emptyDiff(newest.manifest.snapshot, manifest.snapshot, []);
+      const badLinksBody = diffFor(newest.manifest.snapshot, manifest.snapshot, []);
       (badLinksBody as { links: unknown }).links = {};
       writeJson(badLinksDiff, badLinksBody);
       await expect(
@@ -511,6 +592,72 @@ describe("cross-generation regression gate", () => {
           baseline,
         }),
       ).rejects.toThrow("malformed links section");
+
+      // 20. Reusing diff from another DB with identical snapshot fails closed.
+      const wrongDbDiff = join(work, "diff-wrong-db.json");
+      const wrongDbBody = diffFor(newest.manifest.snapshot, manifest.snapshot, []);
+      wrongDbBody.candidate.databaseSha256 = "f".repeat(64);
+      writeJson(wrongDbDiff, wrongDbBody);
+      await expect(
+        publishReading({
+          dir: pkgDir,
+          repo: "example/none",
+          execute: false,
+          registerBaseline: false,
+          report: reportPath,
+          acceptanceReport: acceptPath,
+          diffReport: wrongDbDiff,
+          baseline,
+        }),
+      ).rejects.toThrow("candidate identity/digest mismatch");
+
+      // 21. Empty words array or missing languages fail closed.
+      const missingLangDiff = join(work, "diff-missing-lang.json");
+      const missingLangBody = diffFor(newest.manifest.snapshot, manifest.snapshot, []);
+      missingLangBody.words = missingLangBody.words.filter((w) => w.lang !== "JP");
+      writeJson(missingLangDiff, missingLangBody);
+      await expect(
+        publishReading({
+          dir: pkgDir,
+          repo: "example/none",
+          execute: false,
+          registerBaseline: false,
+          report: reportPath,
+          acceptanceReport: acceptPath,
+          diffReport: missingLangDiff,
+          baseline,
+        }),
+      ).rejects.toThrow("missing required language(s): JP");
+
+      // 22. Malformed missions SetDiff or levels object fails closed.
+      const badMissionsDiff = join(work, "diff-bad-missions.json");
+      const badMissionsBody = diffFor(newest.manifest.snapshot, manifest.snapshot, []);
+      (badMissionsBody as { missions: unknown }).missions = { counts: {} };
+      writeJson(badMissionsDiff, badMissionsBody);
+      await expect(
+        publishReading({
+          dir: pkgDir,
+          repo: "example/none",
+          execute: false,
+          registerBaseline: false,
+          report: reportPath,
+          acceptanceReport: acceptPath,
+          diffReport: badMissionsDiff,
+          baseline,
+        }),
+      ).rejects.toThrow("malformed missions set-diff structure");
+
+      // 23. First publication (--register-baseline --execute) also requires --acceptance.
+      await expect(
+        publishReading({
+          dir: pkgDir,
+          repo: "example/none",
+          execute: true,
+          registerBaseline: true,
+          report: reportPath,
+          baseline: { newest: null, tags: [], skipped: [] },
+        }),
+      ).rejects.toThrow("first publication requires --acceptance");
     } finally {
       rmSync(work, { recursive: true, force: true });
     }

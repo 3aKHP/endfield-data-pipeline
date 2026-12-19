@@ -19,6 +19,7 @@ import {
   READING_COVERAGE_NAME,
   READING_GZIP_MAX_BYTES,
   READING_GZIP_NAME,
+  READING_LANGUAGES,
   READING_MANIFEST_NAME,
   compareResVersion,
   parseCoverage,
@@ -341,10 +342,58 @@ interface ApprovalRecord {
   schema: "efdp-reading-approval/1";
   reason: string;
   baselineSnapshot: string;
+  baselineDatabaseSha256: string;
   candidateSnapshot: string;
   candidateDatabaseSha256: string;
-  baselineDatabaseSha256?: string;
   approvedChanges: string[];
+}
+
+function isNonNegInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isCountPair(value: unknown): value is { baseline: number; candidate: number } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const pair = value as { baseline?: unknown; candidate?: unknown };
+  return isNonNegInt(pair.baseline) && isNonNegInt(pair.candidate);
+}
+
+function validateSetDiff(value: unknown, label: string, diffPath: string): void {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`diff report ${diffPath} has malformed ${label} section`);
+  }
+  const d = value as {
+    counts?: { added?: unknown; removed?: unknown; changed?: unknown };
+    added?: unknown;
+    removed?: unknown;
+    changed?: unknown;
+  };
+  if (
+    !d.counts ||
+    typeof d.counts !== "object" ||
+    !isNonNegInt(d.counts.added) ||
+    !isNonNegInt(d.counts.removed) ||
+    !isNonNegInt(d.counts.changed) ||
+    !Array.isArray(d.added) ||
+    !Array.isArray(d.removed) ||
+    !Array.isArray(d.changed) ||
+    d.added.some((x) => typeof x !== "string") ||
+    d.removed.some((x) => typeof x !== "string") ||
+    d.changed.some((x) => typeof x !== "string") ||
+    d.added.length > d.counts.added ||
+    d.removed.length > d.counts.removed ||
+    d.changed.length > d.counts.changed ||
+    (d.counts.removed > 0 && d.removed.length === 0)
+  ) {
+    throw new Error(`diff report ${diffPath} has malformed ${label} set-diff structure`);
+  }
+}
+
+function validateLevelsSide(value: unknown): boolean {
+  if (value === null) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const side = value as { evidence?: unknown; flows?: unknown };
+  return isNonNegInt(side.evidence) && isNonNegInt(side.flows);
 }
 
 function loadApprovalRecord(path: string): ApprovalRecord {
@@ -356,13 +405,12 @@ function loadApprovalRecord(path: string): ApprovalRecord {
     !a.reason.trim() ||
     typeof a.baselineSnapshot !== "string" ||
     !HEX64.test(a.baselineSnapshot) ||
+    typeof a.baselineDatabaseSha256 !== "string" ||
+    !HEX64.test(a.baselineDatabaseSha256) ||
     typeof a.candidateSnapshot !== "string" ||
     !HEX64.test(a.candidateSnapshot) ||
     typeof a.candidateDatabaseSha256 !== "string" ||
     !HEX64.test(a.candidateDatabaseSha256) ||
-    (a.baselineDatabaseSha256 !== undefined &&
-      (typeof a.baselineDatabaseSha256 !== "string" ||
-        !HEX64.test(a.baselineDatabaseSha256))) ||
     !Array.isArray(a.approvedChanges) ||
     a.approvedChanges.length === 0 ||
     a.approvedChanges.some((c) => typeof c !== "string" || !c.trim() || c.includes("*"))
@@ -377,6 +425,8 @@ function verifyAcceptanceBinding(
   manifest: ReadingManifest,
   manifestBytes: Buffer,
   baselineSnapshot: string | null,
+  baselineDatabaseSha256: string | null,
+  approvalPath?: string,
 ): void {
   const report = JSON.parse(readFileSync(acceptancePath, "utf8")) as {
     ok?: unknown;
@@ -388,7 +438,10 @@ function verifyAcceptanceBinding(
       manifestSha256?: unknown;
     };
     baseline?: {
+      strictBaseline?: unknown;
       baselineSnapshot?: unknown;
+      baselineDatabaseSha256?: unknown;
+      approvalSha256?: unknown;
     };
   };
   if (report.ok !== true) {
@@ -408,9 +461,45 @@ function verifyAcceptanceBinding(
       `acceptance report ${acceptancePath} does not match the candidate package digests (asset may have changed after gating)`,
     );
   }
-  if (baselineSnapshot !== null && report.baseline?.baselineSnapshot !== baselineSnapshot) {
+  if (baselineSnapshot !== null) {
+    if (report.baseline?.baselineSnapshot !== baselineSnapshot) {
+      throw new Error(
+        `acceptance report ${acceptancePath} was gated against baseline ${String(report.baseline?.baselineSnapshot)}, not current baseline ${baselineSnapshot}`,
+      );
+    }
+    if (
+      report.baseline?.strictBaseline !== undefined &&
+      report.baseline.strictBaseline !== true
+    ) {
+      throw new Error(
+        `acceptance report ${acceptancePath} was not gated in strict baseline mode`,
+      );
+    }
+    if (
+      baselineDatabaseSha256 !== null &&
+      report.baseline?.baselineDatabaseSha256 !== undefined &&
+      report.baseline.baselineDatabaseSha256 !== baselineDatabaseSha256
+    ) {
+      throw new Error(
+        `acceptance report ${acceptancePath} baseline database digest mismatch (expected ${baselineDatabaseSha256})`,
+      );
+    }
+  }
+  if (approvalPath) {
+    const expectedApprovalSha = createHash("sha256")
+      .update(readFileSync(approvalPath))
+      .digest("hex");
+    if (report.baseline?.approvalSha256 !== expectedApprovalSha) {
+      throw new Error(
+        `acceptance report ${acceptancePath} approval digest does not match ${approvalPath} (both gate and publish must verify the same approval file)`,
+      );
+    }
+  } else if (
+    typeof report.baseline?.approvalSha256 === "string" &&
+    report.baseline.approvalSha256.length > 0
+  ) {
     throw new Error(
-      `acceptance report ${acceptancePath} was gated against baseline ${String(report.baseline?.baselineSnapshot)}, not current baseline ${baselineSnapshot}`,
+      `acceptance report ${acceptancePath} relied on an approval waiver, but publish received no --approval`,
     );
   }
 }
@@ -424,21 +513,56 @@ function verifyDiffBinding(
 ): void {
   const diff = JSON.parse(readFileSync(diffPath, "utf8")) as {
     schema?: unknown;
-    candidate?: { snapshot?: unknown };
-    baseline?: { snapshot?: unknown };
+    candidate?: {
+      snapshot?: unknown;
+      databaseSha256?: unknown;
+      gzipSha256?: unknown;
+      coverageSha256?: unknown;
+    };
+    baseline?: {
+      snapshot?: unknown;
+      databaseSha256?: unknown;
+      gzipSha256?: unknown;
+      coverageSha256?: unknown;
+    };
+    tables?: Record<string, unknown>;
+    words?: unknown;
+    origins?: { byKind?: unknown; sources?: unknown };
+    missions?: unknown;
+    links?: unknown;
+    sns?: unknown;
+    graph?: unknown;
+    tracks?: unknown;
+    resources?: unknown;
+    levels?: { baseline?: unknown; candidate?: unknown };
+    structural?: {
+      originScenes?: unknown;
+      originDanglingKeys?: unknown;
+      originBlankedActors?: unknown;
+      linksRemoved?: { count?: unknown; sample?: unknown };
+      contentDrops?: unknown;
+    };
     regressions?: unknown;
   };
   if (diff.schema !== "efdp-reading-diff/1") {
     throw new Error(`diff report ${diffPath} has unexpected schema ${String(diff.schema)}`);
   }
-  if (diff.candidate?.snapshot !== manifest.snapshot) {
+  if (
+    diff.candidate?.snapshot !== manifest.snapshot ||
+    diff.candidate?.databaseSha256 !== manifest.database.sha256 ||
+    diff.candidate?.gzipSha256 !== manifest.gzip.sha256 ||
+    diff.candidate?.coverageSha256 !== manifest.coverage.sha256
+  ) {
     throw new Error(
-      `diff report ${diffPath} candidate snapshot mismatch (expected ${manifest.snapshot})`,
+      `diff report ${diffPath} candidate identity/digest mismatch (expected ${manifest.snapshot} / ${manifest.database.sha256})`,
     );
   }
-  if (diff.baseline?.snapshot !== baselineSnapshot) {
+  if (
+    diff.baseline?.snapshot !== baselineSnapshot ||
+    diff.baseline?.databaseSha256 !== baselineDatabaseSha256
+  ) {
     throw new Error(
-      `diff report ${diffPath} baseline snapshot ${String(diff.baseline?.snapshot)} does not match current baseline ${baselineSnapshot}`,
+      `diff report ${diffPath} baseline identity/digest mismatch (expected ${baselineSnapshot} / ${baselineDatabaseSha256})`,
     );
   }
   if (!Array.isArray(diff.regressions)) {
@@ -448,9 +572,10 @@ function verifyDiffBinding(
     throw new Error(`diff report ${diffPath} contains malformed regression entry`);
   }
   const reported = diff.regressions as string[];
-  // Fail closed unless all structured diff sections are present so a stripped
-  // diff report cannot bypass deterministic regression recomputation.
+  // Fail closed unless all structured diff sections are present and well-formed
+  // so a stripped or forged diff report cannot bypass deterministic recomputation.
   const requiredSections = [
+    "tables",
     "words",
     "origins",
     "missions",
@@ -460,6 +585,7 @@ function verifyDiffBinding(
     "tracks",
     "resources",
     "levels",
+    "structural",
   ] as const;
   const missingSections = requiredSections.filter((k) => !(k in diff));
   if (missingSections.length > 0) {
@@ -467,11 +593,21 @@ function verifyDiffBinding(
       `diff report ${diffPath} is missing structured section(s): ${missingSections.join(", ")}`,
     );
   }
-  const words = (diff as { words?: unknown }).words;
+  if (
+    !diff.tables ||
+    typeof diff.tables !== "object" ||
+    Array.isArray(diff.tables) ||
+    !isCountPair(diff.tables.script)
+  ) {
+    throw new Error(`diff report ${diffPath} has malformed tables section (script counts required)`);
+  }
+  const words = diff.words;
+  const seenLangs = new Set<string>();
   if (
     !Array.isArray(words) ||
+    words.length === 0 ||
     words.some((w) => {
-      if (!w || typeof w !== "object") return true;
+      if (!w || typeof w !== "object" || Array.isArray(w)) return true;
       const entry = w as {
         lang?: unknown;
         baseline?: unknown;
@@ -480,21 +616,15 @@ function verifyDiffBinding(
         blanked?: unknown;
         blankedKeys?: unknown;
       };
+      if (typeof entry.lang !== "string" || !entry.lang.trim() || seenLangs.has(entry.lang)) {
+        return true;
+      }
+      seenLangs.add(entry.lang);
       return (
-        typeof entry.lang !== "string" ||
-        !entry.lang.trim() ||
-        typeof entry.baseline !== "number" ||
-        !Number.isInteger(entry.baseline) ||
-        entry.baseline < 0 ||
-        typeof entry.candidate !== "number" ||
-        !Number.isInteger(entry.candidate) ||
-        entry.candidate < 0 ||
-        typeof entry.removed !== "number" ||
-        !Number.isInteger(entry.removed) ||
-        entry.removed < 0 ||
-        typeof entry.blanked !== "number" ||
-        !Number.isInteger(entry.blanked) ||
-        entry.blanked < 0 ||
+        !isNonNegInt(entry.baseline) ||
+        !isNonNegInt(entry.candidate) ||
+        !isNonNegInt(entry.removed) ||
+        !isNonNegInt(entry.blanked) ||
         !Array.isArray(entry.blankedKeys) ||
         entry.blankedKeys.some((k) => typeof k !== "string") ||
         entry.blankedKeys.length > entry.blanked
@@ -502,26 +632,74 @@ function verifyDiffBinding(
     })
   ) {
     throw new Error(
-      `diff report ${diffPath} has malformed words section (lang/counts/blanked/blankedKeys required)`,
+      `diff report ${diffPath} has malformed words section (non-empty unique lang/counts/blanked/blankedKeys required)`,
     );
   }
-  const links = (diff as { links?: unknown }).links as
-    | { baseline?: unknown; candidate?: unknown }
-    | null
-    | undefined;
+  const missingLangs = READING_LANGUAGES.filter((l) => !seenLangs.has(l));
+  if (missingLangs.length > 0) {
+    throw new Error(
+      `diff report ${diffPath} words section is missing required language(s): ${missingLangs.join(", ")}`,
+    );
+  }
   if (
-    !links ||
-    typeof links !== "object" ||
-    typeof links.baseline !== "number" ||
-    !Number.isInteger(links.baseline) ||
-    links.baseline < 0 ||
-    typeof links.candidate !== "number" ||
-    !Number.isInteger(links.candidate) ||
-    links.candidate < 0
+    !diff.origins ||
+    typeof diff.origins !== "object" ||
+    Array.isArray(diff.origins) ||
+    !diff.origins.byKind ||
+    typeof diff.origins.byKind !== "object" ||
+    Array.isArray(diff.origins.byKind)
   ) {
+    throw new Error(`diff report ${diffPath} has malformed origins section`);
+  }
+  const byKindEntries = Object.entries(diff.origins.byKind as Record<string, unknown>);
+  if (byKindEntries.length === 0 || byKindEntries.some(([, v]) => !isCountPair(v))) {
+    throw new Error(`diff report ${diffPath} has malformed origins.byKind counts`);
+  }
+  validateSetDiff(diff.origins.sources, "origins.sources", diffPath);
+  for (const table of ["missions", "sns", "graph", "tracks", "resources"] as const) {
+    validateSetDiff(diff[table], table, diffPath);
+  }
+  if (!isCountPair(diff.links)) {
     throw new Error(
       `diff report ${diffPath} has malformed links section (baseline/candidate counts required)`,
     );
+  }
+  if (
+    !diff.levels ||
+    typeof diff.levels !== "object" ||
+    Array.isArray(diff.levels) ||
+    !("baseline" in diff.levels) ||
+    !("candidate" in diff.levels) ||
+    !validateLevelsSide(diff.levels.baseline) ||
+    !validateLevelsSide(diff.levels.candidate)
+  ) {
+    throw new Error(`diff report ${diffPath} has malformed levels section`);
+  }
+  const st = diff.structural;
+  if (!st || typeof st !== "object" || Array.isArray(st)) {
+    throw new Error(`diff report ${diffPath} has malformed structural section`);
+  }
+  validateSetDiff(st.originScenes, "structural.originScenes", diffPath);
+  if (!isCountPair(st.originDanglingKeys)) {
+    throw new Error(`diff report ${diffPath} has malformed structural.originDanglingKeys`);
+  }
+  if (!isNonNegInt(st.originBlankedActors)) {
+    throw new Error(`diff report ${diffPath} has malformed structural.originBlankedActors`);
+  }
+  if (
+    !st.linksRemoved ||
+    typeof st.linksRemoved !== "object" ||
+    Array.isArray(st.linksRemoved) ||
+    !isNonNegInt(st.linksRemoved.count) ||
+    !Array.isArray(st.linksRemoved.sample) ||
+    st.linksRemoved.sample.some((s) => typeof s !== "string") ||
+    st.linksRemoved.sample.length > st.linksRemoved.count ||
+    (st.linksRemoved.count > 0 && st.linksRemoved.sample.length === 0)
+  ) {
+    throw new Error(`diff report ${diffPath} has malformed structural.linksRemoved`);
+  }
+  if (!Array.isArray(st.contentDrops) || st.contentDrops.some((s) => typeof s !== "string" || !s.trim())) {
+    throw new Error(`diff report ${diffPath} has malformed structural.contentDrops`);
   }
   const computed = computeRegressions(diff as unknown as Omit<DiffReport, "regressions">);
   const regressions = [...new Set([...reported, ...computed])];
@@ -534,10 +712,9 @@ function verifyDiffBinding(
   const approval = loadApprovalRecord(approvalPath);
   if (
     approval.baselineSnapshot !== baselineSnapshot ||
+    approval.baselineDatabaseSha256 !== baselineDatabaseSha256 ||
     approval.candidateSnapshot !== manifest.snapshot ||
-    approval.candidateDatabaseSha256 !== manifest.database.sha256 ||
-    (approval.baselineDatabaseSha256 !== undefined &&
-      approval.baselineDatabaseSha256 !== baselineDatabaseSha256)
+    approval.candidateDatabaseSha256 !== manifest.database.sha256
   ) {
     throw new Error(`approval record ${approvalPath} does not match the compared generation identities`);
   }
@@ -589,11 +766,15 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
       manifest,
       manifestBytes,
       baseline.newest?.manifest.snapshot ?? null,
+      baseline.newest?.manifest.database.sha256 ?? null,
+      options.approval,
     );
     steps.push("verified acceptance report binding");
-  } else if (options.execute && baseline.newest) {
+  } else if (options.execute) {
     throw new Error(
-      `a published baseline exists (${baseline.newest.tag}); --acceptance is required before publishing`,
+      baseline.newest
+        ? `a published baseline exists (${baseline.newest.tag}); --acceptance is required before publishing`
+        : "first publication requires --acceptance before publishing",
     );
   }
   if (baseline.newest && options.diffReport) {

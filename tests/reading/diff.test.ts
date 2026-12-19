@@ -122,4 +122,60 @@ describe("reading diff", () => {
       rmSync(baseline, { recursive: true, force: true });
     }
   });
+
+  test("catches gutted content payloads, removed links masked by additions, blanked actors, and script drops", async () => {
+    const fixture = buildFixture();
+    const candidate = mkdtempSync(join(tmpdir(), "efdp-diff-struct-c-"));
+    const baseline = mkdtempSync(join(tmpdir(), "efdp-diff-struct-b-"));
+    try {
+      fixture.write(baseline);
+      fixture.write(candidate);
+      const gzPath = join(candidate, READING_GZIP_NAME);
+      const manifestPath = join(candidate, READING_MANIFEST_NAME);
+      const dbPath = join(candidate, ".mut.sqlite");
+      writeFileSync(dbPath, gunzipSync(readFileSync(gzPath)));
+      const db = new Database(dbPath);
+      try {
+        // Keep mission ID intact, but gut its steps array.
+        const m = JSON.parse(
+          (db.query("select data from missions where id='m_fixture'").get() as { data: string }).data,
+        );
+        m.steps = [];
+        db.query("update missions set data=? where id='m_fixture'").run(JSON.stringify(m));
+        // Drop existing link, add two unrelated links so total links increases (1 -> 2).
+        db.exec("delete from links");
+        db.query("insert into links values(?,?,?,?,?)").run("m_new", "q1", "dlg_x", "direct", "p1");
+        db.query("insert into links values(?,?,?,?,?)").run("m_new", "q2", "dlg_y", "direct", "p2");
+        // Blank actor on an origin row whose key & src stay intact.
+        db.query("update origin set actor='' where actor is not null and actor <> ''").run();
+        // Empty script table.
+        db.exec("delete from script");
+      } finally {
+        db.close();
+      }
+      const dbBytes = readFileSync(dbPath);
+      const gzBytes = gzipSync(dbBytes);
+      writeFileSync(gzPath, gzBytes);
+      rmSync(dbPath, { force: true });
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+        database: { bytes: number; sha256: string };
+        gzip: { bytes: number; sha256: string };
+      };
+      manifest.database = { bytes: dbBytes.length, sha256: sha256(dbBytes) };
+      manifest.gzip = { bytes: gzBytes.length, sha256: sha256(gzBytes) };
+      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+
+      const report = await diffReading({ candidate, baseline, repo: "example/none" });
+      expect(report.candidate.databaseSha256).toBe(manifest.database.sha256);
+      expect(report.baseline.databaseSha256).toBe(fixture.manifest.database.sha256);
+      expect(report.links.candidate).toBeGreaterThan(report.links.baseline);
+      expect(report.regressions).toContain("mission m_fixture steps dropped: 1 → 0");
+      expect(report.regressions.some((r) => r.startsWith("links removed (1):"))).toBe(true);
+      expect(report.regressions.some((r) => r.startsWith("origin actors blanked:"))).toBe(true);
+      expect(report.regressions).toContain("script dropped: 1 → 0");
+    } finally {
+      rmSync(candidate, { recursive: true, force: true });
+      rmSync(baseline, { recursive: true, force: true });
+    }
+  });
 });
