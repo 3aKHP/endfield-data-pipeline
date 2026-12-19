@@ -57,7 +57,7 @@ env:
   # publication. The gate validates the ref and refuses anything that is not a
   # full commit SHA, so a branch-like value can never check out a moving
   # target. Raise it to a newer reviewed commit together with a manual dry run.
-  READING_MCP_REF: "c12df172451d3bda641691e0ddde379e5e410ae4"
+  READING_MCP_REF: "a95bc9da4be7ea5c6eb829ca30ae3a15a2351780"
 
 jobs:
   build:

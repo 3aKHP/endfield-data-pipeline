@@ -475,6 +475,42 @@ describe("cross-generation regression gate", () => {
           baseline,
         }),
       ).rejects.toThrow("words EN blanked (1): t_en_1");
+
+      // 18. Partial words entry missing baseline/candidate/removed fails closed.
+      const partialWordsDiff = join(work, "diff-partial-words.json");
+      const partialWordsBody = emptyDiff(newest.manifest.snapshot, manifest.snapshot, []);
+      (partialWordsBody.words as unknown[]).push({ lang: "EN", blanked: 0, blankedKeys: [] });
+      writeJson(partialWordsDiff, partialWordsBody);
+      await expect(
+        publishReading({
+          dir: pkgDir,
+          repo: "example/none",
+          execute: false,
+          registerBaseline: false,
+          report: reportPath,
+          acceptanceReport: acceptPath,
+          diffReport: partialWordsDiff,
+          baseline,
+        }),
+      ).rejects.toThrow("malformed words section");
+
+      // 19. Malformed links section fails closed.
+      const badLinksDiff = join(work, "diff-bad-links.json");
+      const badLinksBody = emptyDiff(newest.manifest.snapshot, manifest.snapshot, []);
+      (badLinksBody as { links: unknown }).links = {};
+      writeJson(badLinksDiff, badLinksBody);
+      await expect(
+        publishReading({
+          dir: pkgDir,
+          repo: "example/none",
+          execute: false,
+          registerBaseline: false,
+          report: reportPath,
+          acceptanceReport: acceptPath,
+          diffReport: badLinksDiff,
+          baseline,
+        }),
+      ).rejects.toThrow("malformed links section");
     } finally {
       rmSync(work, { recursive: true, force: true });
     }

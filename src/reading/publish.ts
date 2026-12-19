@@ -472,19 +472,55 @@ function verifyDiffBinding(
     !Array.isArray(words) ||
     words.some((w) => {
       if (!w || typeof w !== "object") return true;
-      const entry = w as { lang?: unknown; blanked?: unknown; blankedKeys?: unknown };
+      const entry = w as {
+        lang?: unknown;
+        baseline?: unknown;
+        candidate?: unknown;
+        removed?: unknown;
+        blanked?: unknown;
+        blankedKeys?: unknown;
+      };
       return (
         typeof entry.lang !== "string" ||
+        !entry.lang.trim() ||
+        typeof entry.baseline !== "number" ||
+        !Number.isInteger(entry.baseline) ||
+        entry.baseline < 0 ||
+        typeof entry.candidate !== "number" ||
+        !Number.isInteger(entry.candidate) ||
+        entry.candidate < 0 ||
+        typeof entry.removed !== "number" ||
+        !Number.isInteger(entry.removed) ||
+        entry.removed < 0 ||
         typeof entry.blanked !== "number" ||
         !Number.isInteger(entry.blanked) ||
         entry.blanked < 0 ||
         !Array.isArray(entry.blankedKeys) ||
-        entry.blankedKeys.some((k) => typeof k !== "string")
+        entry.blankedKeys.some((k) => typeof k !== "string") ||
+        entry.blankedKeys.length > entry.blanked
       );
     })
   ) {
     throw new Error(
-      `diff report ${diffPath} has malformed words section (blanked/blankedKeys required)`,
+      `diff report ${diffPath} has malformed words section (lang/counts/blanked/blankedKeys required)`,
+    );
+  }
+  const links = (diff as { links?: unknown }).links as
+    | { baseline?: unknown; candidate?: unknown }
+    | null
+    | undefined;
+  if (
+    !links ||
+    typeof links !== "object" ||
+    typeof links.baseline !== "number" ||
+    !Number.isInteger(links.baseline) ||
+    links.baseline < 0 ||
+    typeof links.candidate !== "number" ||
+    !Number.isInteger(links.candidate) ||
+    links.candidate < 0
+  ) {
+    throw new Error(
+      `diff report ${diffPath} has malformed links section (baseline/candidate counts required)`,
     );
   }
   const computed = computeRegressions(diff as unknown as Omit<DiffReport, "regressions">);
