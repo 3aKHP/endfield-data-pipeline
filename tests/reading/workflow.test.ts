@@ -102,11 +102,17 @@ describe("reading-pipeline.yml publish guard", () => {
     expect(yaml).toContain('test "$BUILD_RESULT" = "success"');
     expect(yaml).toContain('test "$BUILD_STATUS" = "built"');
     expect(yaml).toContain('test "$GATE_RESULT" = "success"');
-    // Dynamic r1 -> r2 -> r3 baseline derivation and reviewed approval propagation.
+    // Dynamic r1 -> r2 -> r3 baseline derivation, read-only producer gate on dry runs,
+    // single-line Bash input guards, tracked non-symlink approval checks, and --revision= form.
     expect(yaml).toContain('--write-baseline');
     expect(yaml).toContain('--baseline "$RUNNER_TEMP/prev-baseline.json"');
     expect(yaml).toContain('--strict-baseline');
     expect(yaml).toContain('approvals/reading/$APPROVAL_FILE');
+    expect(yaml).toContain('Run read-only producer diff and approval gate');
+    expect(yaml).toContain('git ls-files --error-unmatch --');
+    expect(yaml).toContain('[ -L "$src" ]');
+    expect(yaml).toContain('args+=("--revision=$REVISION")');
+    expect(yaml).not.toContain('grep -Eq');
   });
 
   const baseAuthorized: GhaContext = {

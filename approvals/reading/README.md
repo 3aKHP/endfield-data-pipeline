@@ -4,9 +4,12 @@ This directory holds PR-reviewed approval records for legitimate upstream remova
 
 ## Workflow
 
-1. A scheduled or manual `dry_run: true` run of `.github/workflows/reading-pipeline.yml` fails with unapproved regressions in `reading-reports` (`reading.diff.json`) and/or `reading-acceptance` (`acceptance.json`).
+1. A scheduled or manual `dry_run: true` run of `.github/workflows/reading-pipeline.yml` distinguishes three failure classes:
+   - **Unconfirmed same-version drift (exit 2 in `build`)**: upstream inputs or rules changed inside the same `res_version`. Inspect `reading-reports` (`reading.diff.json`); to confirm a republication, re-run with an explicit higher `revision`.
+   - **Consumer acceptance regression (in `gate`)**: `EndField-MCP` `accept:reading --strict-baseline` failed against the previous published release (`reading-acceptance` artifact).
+   - **Producer diff regression (in `gate` dry-run producer check and `publish`)**: `efdp reading diff` recorded unapproved structural or count regressions (`reading-reports` artifact).
 2. A maintainer verifies that every listed change is an expected official upstream revision (not an extractor bug or truncated build).
-3. Open a PR against `main` adding `approvals/reading/<name>.json`:
+3. Open a PR against `main` adding a regular tracked file `approvals/reading/<name>.json`:
    ```json
    {
      "schema": "efdp-reading-approval/1",
@@ -21,4 +24,4 @@ This directory holds PR-reviewed approval records for legitimate upstream remova
    }
    ```
 4. Wildcards (`*`) and empty `approvedChanges` are rejected by both producer and consumer.
-5. After the PR is merged into `main`, trigger `Reading Pipeline` via `workflow_dispatch` on `main` with `dry_run: false` and `approval_file: "<name>.json"` (plus `revision: "<N>"` if confirming a same-version republication). Both `gate` and `publish` verify the exact SHA-256 of the same approval file.
+5. After the PR is merged into `main`, trigger `Reading Pipeline` via `workflow_dispatch` on `main` with `dry_run: false` and `approval_file: "<name>.json"` (plus `revision: "<N>"` if confirming a same-version republication). Both `gate` (consumer + read-only producer check) and `publish` verify the exact SHA-256 of the same tracked approval file.

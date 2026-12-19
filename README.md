@@ -47,7 +47,10 @@ bun run efdp reading build --mode installed --out work/installed
 # 比较两个快照包的内容
 bun run efdp reading diff --candidate work/reading --baseline reading-<资源版本>-r1
 
-# 预览发布；加 --execute 才真正执行（需传入消费端验收报告，已有基线时还需传 --diff；可按需附 --approval）
+# 预览发布（只读校验；需传入消费端验收报告，已有基线时还需传 --diff；可按需附 --approval）
+bun run efdp reading publish --dir work/reading --acceptance work/acceptance.json --diff work/reading.diff.json
+
+# 正式执行发布（显式加 --execute）
 bun run efdp reading publish --dir work/reading --acceptance work/acceptance.json --diff work/reading.diff.json --execute
 ```
 

@@ -284,7 +284,7 @@ function scopeStat(db: Database, schema: Schema, id: string): ScopeStat | null {
     steps: Array.isArray(data.steps) ? data.steps.length : 0,
     path: Array.isArray(data.path) ? data.path.length : 0,
     links: n(`select count(*) n from ${schema}.links where m=?`, id),
-    graphs: n(`select count(*) n from ${schema}.graph where id like ? escape '\\'`, `dlg_${escaped}\\_%`),
+    graphs: n(`select count(*) n from ${schema}.graph where id like ? escape '\\'`, `dlg\\_${escaped}\\_%`),
     // Scenes are named `<kind>_<mission>_<n>`; the mission follows the first underscore.
     origins: n(
       `select count(*) n from ${schema}.origin where substr(scene, instr(scene, '_') + 1) like ? escape '\\'`,
@@ -295,7 +295,7 @@ function scopeStat(db: Database, schema: Schema, id: string): ScopeStat | null {
 
 /** Dialogue trees named after a mission, compared between the two sides. */
 function scopeGraphs(db: Database, id: string): SetDiff {
-  const pattern = `dlg_${escapeLike(id)}\\_%`;
+  const pattern = `dlg\\_${escapeLike(id)}\\_%`;
   const rows = (sql: string, params: readonly string[]): string[] =>
     (db.query(sql).all(...params) as Array<{ id: string }>).map((r) => r.id);
   const inSide = (a: Schema, b: Schema): string =>
@@ -348,14 +348,14 @@ function countSnsChoices(parsed: Row): number {
  */
 function detectContentDrops(db: Database): string[] {
   const drops: string[] = [];
-  const pairs = (table: string, key: string): Array<{ id: string; baseData: string; candData: string }> =>
+  const pairs = (table: string, key: string): Iterable<{ id: string; baseData: string; candData: string }> =>
     db
       .query(
         `select x.${key} as id, x.data as baseData, y.data as candData ` +
           `from base.${table} x join main.${table} y on y.${key}=x.${key} ` +
           `where y.data is not x.data order by x.${key}`,
       )
-      .all() as Array<{ id: string; baseData: string; candData: string }>;
+      .iterate() as Iterable<{ id: string; baseData: string; candData: string }>;
 
   for (const row of pairs("missions", "id")) {
     try {
@@ -407,7 +407,9 @@ function detectContentDrops(db: Database): string[] {
     try {
       const bCount = countEntries(JSON.parse(row.baseData));
       const cCount = countEntries(JSON.parse(row.candData));
-      if (bCount !== null && cCount !== null && cCount < bCount) {
+      if (bCount !== null && cCount === null) {
+        drops.push(`resource ${row.id} lost collection structure (was ${bCount} entries)`);
+      } else if (bCount !== null && cCount !== null && cCount < bCount) {
         drops.push(`resource ${row.id} entries dropped: ${bCount} → ${cCount}`);
       }
     } catch {
@@ -522,13 +524,32 @@ export async function diffReading(options: DiffOptions): Promise<DiffReport> {
       BLANK_CHARS,
       BLANK_CHARS,
     );
-    const removedLinksList = list(
-      "select m || '/' || q || '->' || scene || ':' || role as edge from (" +
-        "select distinct m, q, scene, role from base.links " +
-        "except " +
-        "select distinct m, q, scene, role from main.links" +
-        ") order by edge",
-    );
+    const removedLinkRows = database
+      .query(
+        "with " +
+          "b as (" +
+          "  select coalesce(m, '') as m, coalesce(q, '') as q, coalesce(scene, '') as scene, " +
+          "         coalesce(role, '') as role, coalesce(path, '') as path, count(*) as n " +
+          "  from base.links group by 1, 2, 3, 4, 5" +
+          "), " +
+          "c as (" +
+          "  select coalesce(m, '') as m, coalesce(q, '') as q, coalesce(scene, '') as scene, " +
+          "         coalesce(role, '') as role, coalesce(path, '') as path, count(*) as n " +
+          "  from main.links group by 1, 2, 3, 4, 5" +
+          ") " +
+          "select " +
+          "  b.m || '/' || b.q || '->' || b.scene || ':' || b.role || " +
+          "    case when b.path <> '' then '@' || b.path else '' end || " +
+          "    case when coalesce(c.n, 0) > 0 then ' (' || b.n || '→' || coalesce(c.n, 0) || ')' else '' end as edge, " +
+          "  b.n - coalesce(c.n, 0) as dropped " +
+          "from b left join c " +
+          "  on c.m=b.m and c.q=b.q and c.scene=b.scene and c.role=b.role and c.path=b.path " +
+          "where coalesce(c.n, 0) < b.n " +
+          "order by edge",
+      )
+      .all() as Array<{ edge: string; dropped: number }>;
+    const removedLinksCount = removedLinkRows.reduce((sum, r) => sum + Number(r.dropped), 0);
+    const removedLinksSample = removedLinkRows.slice(0, LIST_LIMIT).map((r) => r.edge);
     const contentDrops = detectContentDrops(database);
     const body: Omit<DiffReport, "regressions"> = {
       schema: "efdp-reading-diff/1",
@@ -551,8 +572,8 @@ export async function diffReading(options: DiffOptions): Promise<DiffReport> {
         originDanglingKeys,
         originBlankedActors,
         linksRemoved: {
-          count: removedLinksList.length,
-          sample: removedLinksList.slice(0, LIST_LIMIT),
+          count: removedLinksCount,
+          sample: removedLinksSample,
         },
         contentDrops,
       },

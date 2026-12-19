@@ -5,7 +5,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { Database } from "bun:sqlite";
-import { READING_GZIP_NAME, READING_MANIFEST_NAME } from "../../src/reading/contract.js";
+import {
+  READING_COVERAGE_NAME,
+  READING_GZIP_NAME,
+  READING_MANIFEST_NAME,
+} from "../../src/reading/contract.js";
 import { buildFixture } from "../../src/reading/fixture.js";
 import { diffReading } from "../../src/reading/diff.js";
 
@@ -173,6 +177,88 @@ describe("reading diff", () => {
       expect(report.regressions.some((r) => r.startsWith("links removed (1):"))).toBe(true);
       expect(report.regressions.some((r) => r.startsWith("origin actors blanked:"))).toBe(true);
       expect(report.regressions).toContain("script dropped: 1 → 0");
+    } finally {
+      rmSync(candidate, { recursive: true, force: true });
+      rmSync(baseline, { recursive: true, force: true });
+    }
+  });
+
+  test("catches resource nulling, path-distinct/multiplicity/nullable link drops, and LIKE prefix decoy IDs", async () => {
+    const fixture = buildFixture();
+    const candidate = mkdtempSync(join(tmpdir(), "efdp-diff-edge-c-"));
+    const baseline = mkdtempSync(join(tmpdir(), "efdp-diff-edge-b-"));
+    try {
+      fixture.write(baseline);
+      fixture.write(candidate);
+      const mutatePkg = (dir: string, fn: (db: Database) => void) => {
+        const gzPath = join(dir, READING_GZIP_NAME);
+        const manifestPath = join(dir, READING_MANIFEST_NAME);
+        const covPath = join(dir, READING_COVERAGE_NAME);
+        const dbPath = join(dir, ".mut.sqlite");
+        writeFileSync(dbPath, gunzipSync(readFileSync(gzPath)));
+        const db = new Database(dbPath);
+        let graphCount = 1;
+        try {
+          fn(db);
+          graphCount = (db.query("select count(*) n from graph").get() as { n: number }).n;
+        } finally {
+          db.close();
+        }
+        const cov = JSON.parse(readFileSync(covPath, "utf8")) as { counts: Record<string, number> };
+        cov.counts.graph = graphCount;
+        const covBytes = Buffer.from(JSON.stringify(cov, null, 2) + "\n", "utf8");
+        writeFileSync(covPath, covBytes);
+        const dbBytes = readFileSync(dbPath);
+        const gzBytes = gzipSync(dbBytes);
+        writeFileSync(gzPath, gzBytes);
+        rmSync(dbPath, { force: true });
+        const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+          database: { bytes: number; sha256: string };
+          gzip: { bytes: number; sha256: string };
+          coverage: { bytes: number; sha256: string };
+        };
+        manifest.database = { bytes: dbBytes.length, sha256: sha256(dbBytes) };
+        manifest.gzip = { bytes: gzBytes.length, sha256: sha256(gzBytes) };
+        manifest.coverage = { bytes: covBytes.length, sha256: sha256(covBytes) };
+        writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+      };
+
+      // Baseline has: two links differing only by path, one link with null path,
+      // and a decoy graph id `dlgXm_fixture_0` that must NOT match `dlg\_m_fixture\_%`.
+      mutatePkg(baseline, (db) => {
+        db.query("insert into links values(?,?,?,?,?)").run("m_fixture", "q1", "dlg_a", "direct", "path/1");
+        db.query("insert into links values(?,?,?,?,?)").run("m_fixture", "q1", "dlg_a", "direct", "path/2");
+        db.query("insert into links values(?,?,?,?,?)").run("m_fixture", "q2", "dlg_b", "direct", null);
+        db.query("insert into graph values(?,?,?,?)").run("dlgXm_fixture_0", "p", "f", '{"nodes":[],"edges":[]}');
+      });
+
+      // Candidate: drops path/2 (and adds unrelated link so total links doesn't drop),
+      // drops the null-path link, and turns CharacterTable.json into JSON null.
+      mutatePkg(candidate, (db) => {
+        db.query("insert into links values(?,?,?,?,?)").run("m_fixture", "q1", "dlg_a", "direct", "path/1");
+        db.query("insert into links values(?,?,?,?,?)").run("m_fixture", "q9", "dlg_z", "direct", "path/9");
+        db.query("insert into links values(?,?,?,?,?)").run("m_fixture", "q9", "dlg_z", "direct", "path/10");
+        db.query("insert into graph values(?,?,?,?)").run("dlgXm_fixture_0", "p", "f", '{"nodes":[],"edges":[]}');
+        db.query("update resources set data='null' where path='tables/CharacterTable.json'").run();
+      });
+
+      const report = await diffReading({
+        candidate,
+        baseline,
+        repo: "example/none",
+        scopes: ["m_fixture"],
+      });
+      // Decoy graph ID `dlgXm_fixture_0` was NOT counted under m_fixture (only original fixture graph or 0).
+      expect(report.scopes[0]?.baseline?.graphs).toBe(0);
+      // Resource replaced by null is explicitly caught.
+      expect(
+        report.regressions.some((r) => r.includes("tables/CharacterTable.json lost collection structure")),
+      ).toBe(true);
+      // Both path/2 link and nullable-path link are caught with non-null string samples.
+      expect(report.structural.linksRemoved.count).toBe(2);
+      expect(report.structural.linksRemoved.sample.every((s) => typeof s === "string" && s.length > 0)).toBe(true);
+      expect(report.structural.linksRemoved.sample.some((s) => s.includes("@path/2"))).toBe(true);
+      expect(report.structural.linksRemoved.sample.some((s) => s.includes("dlg_b"))).toBe(true);
     } finally {
       rmSync(candidate, { recursive: true, force: true });
       rmSync(baseline, { recursive: true, force: true });

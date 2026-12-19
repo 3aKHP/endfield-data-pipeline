@@ -15,6 +15,7 @@ import { runGh } from "../github.js";
 import { loadBaseline, type Baseline, type Published } from "./baseline.js";
 import {
   READING_ASSETS,
+  READING_COUNT_TABLES,
   READING_COVERAGE_MAX_BYTES,
   READING_COVERAGE_NAME,
   READING_GZIP_MAX_BYTES,
@@ -396,10 +397,12 @@ function validateLevelsSide(value: unknown): boolean {
   return isNonNegInt(side.evidence) && isNonNegInt(side.flows);
 }
 
-function loadApprovalRecord(path: string): ApprovalRecord {
-  const a = JSON.parse(readFileSync(path, "utf8")) as Partial<ApprovalRecord>;
+function loadApprovalRecordFromBytes(path: string, bytes: Buffer): ApprovalRecord {
+  const a = JSON.parse(bytes.toString("utf8")) as Partial<ApprovalRecord>;
   if (
     !a ||
+    typeof a !== "object" ||
+    Array.isArray(a) ||
     a.schema !== "efdp-reading-approval/1" ||
     typeof a.reason !== "string" ||
     !a.reason.trim() ||
@@ -418,6 +421,28 @@ function loadApprovalRecord(path: string): ApprovalRecord {
     throw new Error(`approval record ${path} is malformed or contains wildcard waivers`);
   }
   return a as ApprovalRecord;
+}
+
+function validateApprovalIdentity(
+  approvalPath: string,
+  manifest: ReadingManifest,
+  baselineSnapshot: string | null,
+  baselineDatabaseSha256: string | null,
+): { approval: ApprovalRecord; sha256: string } {
+  const bytes = readFileSync(approvalPath);
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const approval = loadApprovalRecordFromBytes(approvalPath, bytes);
+  if (
+    baselineSnapshot === null ||
+    baselineDatabaseSha256 === null ||
+    approval.baselineSnapshot !== baselineSnapshot ||
+    approval.baselineDatabaseSha256 !== baselineDatabaseSha256 ||
+    approval.candidateSnapshot !== manifest.snapshot ||
+    approval.candidateDatabaseSha256 !== manifest.database.sha256
+  ) {
+    throw new Error(`approval record ${approvalPath} does not match the compared generation identities`);
+  }
+  return { approval, sha256 };
 }
 
 function verifyAcceptanceBinding(
@@ -441,7 +466,9 @@ function verifyAcceptanceBinding(
       strictBaseline?: unknown;
       baselineSnapshot?: unknown;
       baselineDatabaseSha256?: unknown;
+      approval?: unknown;
       approvalSha256?: unknown;
+      notes?: unknown;
     };
   };
   if (report.ok !== true) {
@@ -485,19 +512,43 @@ function verifyAcceptanceBinding(
       );
     }
   }
+  const hasApprovedNotes =
+    Array.isArray(report.baseline?.notes) &&
+    report.baseline.notes.some((n) => typeof n === "string" && n.includes("[approved]"));
+  const hasLegacyApproval =
+    typeof report.baseline?.approval === "string" && report.baseline.approval.trim().length > 0;
+  const hasApprovalDigest =
+    typeof report.baseline?.approvalSha256 === "string" &&
+    report.baseline.approvalSha256.length > 0;
+
   if (approvalPath) {
-    const expectedApprovalSha = createHash("sha256")
-      .update(readFileSync(approvalPath))
-      .digest("hex");
+    // Always validate schema, wildcard ban, and 4-way generation identity even
+    // when producer diff is clean (consumer-only waivers).
+    const { sha256: expectedApprovalSha } = validateApprovalIdentity(
+      approvalPath,
+      manifest,
+      baselineSnapshot,
+      baselineDatabaseSha256,
+    );
+    if (report.baseline?.strictBaseline !== true) {
+      throw new Error(
+        `acceptance report ${acceptancePath} must run in strict baseline mode when using --approval`,
+      );
+    }
+    if (
+      baselineDatabaseSha256 !== null &&
+      report.baseline?.baselineDatabaseSha256 !== baselineDatabaseSha256
+    ) {
+      throw new Error(
+        `acceptance report ${acceptancePath} must record matching baselineDatabaseSha256 when using --approval`,
+      );
+    }
     if (report.baseline?.approvalSha256 !== expectedApprovalSha) {
       throw new Error(
         `acceptance report ${acceptancePath} approval digest does not match ${approvalPath} (both gate and publish must verify the same approval file)`,
       );
     }
-  } else if (
-    typeof report.baseline?.approvalSha256 === "string" &&
-    report.baseline.approvalSha256.length > 0
-  ) {
+  } else if (hasApprovalDigest || hasLegacyApproval || hasApprovedNotes) {
     throw new Error(
       `acceptance report ${acceptancePath} relied on an approval waiver, but publish received no --approval`,
     );
@@ -507,6 +558,7 @@ function verifyAcceptanceBinding(
 function verifyDiffBinding(
   diffPath: string,
   manifest: ReadingManifest,
+  coverage: ReadingCoverage,
   baselineSnapshot: string,
   baselineDatabaseSha256: string,
   approvalPath?: string,
@@ -593,15 +645,25 @@ function verifyDiffBinding(
       `diff report ${diffPath} is missing structured section(s): ${missingSections.join(", ")}`,
     );
   }
-  if (
-    !diff.tables ||
-    typeof diff.tables !== "object" ||
-    Array.isArray(diff.tables) ||
-    !isCountPair(diff.tables.script)
-  ) {
-    throw new Error(`diff report ${diffPath} has malformed tables section (script counts required)`);
+  if (!diff.tables || typeof diff.tables !== "object" || Array.isArray(diff.tables)) {
+    throw new Error(`diff report ${diffPath} has malformed tables section`);
+  }
+  const tablesMap = diff.tables as Record<string, unknown>;
+  for (const t of [...READING_COUNT_TABLES, "links", "script"] as const) {
+    if (!isCountPair(tablesMap[t])) {
+      throw new Error(`diff report ${diffPath} is missing valid tables.${t} counts`);
+    }
+  }
+  for (const t of READING_COUNT_TABLES) {
+    const pair = tablesMap[t] as { baseline: number; candidate: number };
+    if (pair.candidate !== coverage.counts[t]) {
+      throw new Error(
+        `diff report ${diffPath} tables.${t}.candidate (${pair.candidate}) disagrees with verified coverage (${coverage.counts[t]})`,
+      );
+    }
   }
   const words = diff.words;
+  const coverageLocaleCounts = new Map(coverage.locales.map((l) => [l.lang, l.n]));
   const seenLangs = new Set<string>();
   if (
     !Array.isArray(words) ||
@@ -612,7 +674,9 @@ function verifyDiffBinding(
         lang?: unknown;
         baseline?: unknown;
         candidate?: unknown;
+        added?: unknown;
         removed?: unknown;
+        changed?: unknown;
         blanked?: unknown;
         blankedKeys?: unknown;
       };
@@ -620,19 +684,30 @@ function verifyDiffBinding(
         return true;
       }
       seenLangs.add(entry.lang);
-      return (
+      if (
         !isNonNegInt(entry.baseline) ||
         !isNonNegInt(entry.candidate) ||
+        !isNonNegInt(entry.added) ||
         !isNonNegInt(entry.removed) ||
+        !isNonNegInt(entry.changed) ||
         !isNonNegInt(entry.blanked) ||
         !Array.isArray(entry.blankedKeys) ||
         entry.blankedKeys.some((k) => typeof k !== "string") ||
         entry.blankedKeys.length > entry.blanked
-      );
+      ) {
+        return true;
+      }
+      if (entry.removed > entry.baseline) return true;
+      const surviving = entry.baseline - entry.removed;
+      if (surviving + entry.added !== entry.candidate) return true;
+      if (entry.changed > surviving || entry.blanked > surviving) return true;
+      const covCount = coverageLocaleCounts.get(entry.lang);
+      if (covCount !== undefined && entry.candidate !== covCount) return true;
+      return false;
     })
   ) {
     throw new Error(
-      `diff report ${diffPath} has malformed words section (non-empty unique lang/counts/blanked/blankedKeys required)`,
+      `diff report ${diffPath} has malformed or inconsistent words section (valid arithmetic and coverage parity required)`,
     );
   }
   const missingLangs = READING_LANGUAGES.filter((l) => !seenLangs.has(l));
@@ -655,14 +730,42 @@ function verifyDiffBinding(
   if (byKindEntries.length === 0 || byKindEntries.some(([, v]) => !isCountPair(v))) {
     throw new Error(`diff report ${diffPath} has malformed origins.byKind counts`);
   }
+  const originTable = tablesMap["origin"] as { baseline: number; candidate: number };
+  let byKindBaseSum = 0;
+  let byKindCandSum = 0;
+  for (const [, v] of byKindEntries) {
+    const pair = v as { baseline: number; candidate: number };
+    byKindBaseSum += pair.baseline;
+    byKindCandSum += pair.candidate;
+  }
+  if (byKindBaseSum !== originTable.baseline || byKindCandSum !== originTable.candidate) {
+    throw new Error(
+      `diff report ${diffPath} origins.byKind totals (${byKindBaseSum}→${byKindCandSum}) do not reconcile with tables.origin (${originTable.baseline}→${originTable.candidate})`,
+    );
+  }
   validateSetDiff(diff.origins.sources, "origins.sources", diffPath);
   for (const table of ["missions", "sns", "graph", "tracks", "resources"] as const) {
     validateSetDiff(diff[table], table, diffPath);
+    const setCounts = (diff[table] as { counts: { added: number; removed: number; changed: number } }).counts;
+    const tPair = tablesMap[table] as { baseline: number; candidate: number };
+    if (
+      setCounts.removed > tPair.baseline ||
+      tPair.baseline - setCounts.removed + setCounts.added !== tPair.candidate
+    ) {
+      throw new Error(
+        `diff report ${diffPath} ${table} set counts do not reconcile with tables.${table}`,
+      );
+    }
   }
   if (!isCountPair(diff.links)) {
     throw new Error(
       `diff report ${diffPath} has malformed links section (baseline/candidate counts required)`,
     );
+  }
+  const linksPair = diff.links as { baseline: number; candidate: number };
+  const linksTable = tablesMap["links"] as { baseline: number; candidate: number };
+  if (linksPair.baseline !== linksTable.baseline || linksPair.candidate !== linksTable.candidate) {
+    throw new Error(`diff report ${diffPath} links counts disagree with tables.links`);
   }
   if (
     !diff.levels ||
@@ -703,22 +806,19 @@ function verifyDiffBinding(
   }
   const computed = computeRegressions(diff as unknown as Omit<DiffReport, "regressions">);
   const regressions = [...new Set([...reported, ...computed])];
+  // Always validate any supplied approval record (schema, wildcard ban, and exact
+  // 4-way generation identity) even when the producer diff itself is clean.
+  const validatedApproval = approvalPath
+    ? validateApprovalIdentity(approvalPath, manifest, baselineSnapshot, baselineDatabaseSha256)
+        .approval
+    : null;
   if (regressions.length === 0) return;
-  if (!approvalPath) {
+  if (!validatedApproval) {
     throw new Error(
       `diff report ${diffPath} has ${regressions.length} unapproved regression(s): ${regressions.slice(0, 5).join("; ")}`,
     );
   }
-  const approval = loadApprovalRecord(approvalPath);
-  if (
-    approval.baselineSnapshot !== baselineSnapshot ||
-    approval.baselineDatabaseSha256 !== baselineDatabaseSha256 ||
-    approval.candidateSnapshot !== manifest.snapshot ||
-    approval.candidateDatabaseSha256 !== manifest.database.sha256
-  ) {
-    throw new Error(`approval record ${approvalPath} does not match the compared generation identities`);
-  }
-  const allowed = new Set(approval.approvedChanges);
+  const allowed = new Set(validatedApproval.approvedChanges);
   const unapproved = regressions.filter((r) => !allowed.has(r));
   if (unapproved.length > 0) {
     throw new Error(
@@ -781,6 +881,7 @@ export async function publishReading(options: PublishOptions): Promise<PublishRe
     verifyDiffBinding(
       options.diffReport,
       manifest,
+      coverage,
       baseline.newest.manifest.snapshot,
       baseline.newest.manifest.database.sha256,
       options.approval,
