@@ -122,8 +122,12 @@ jobs:
         if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/reports"
+          # The diff report exists only once there is a published snapshot to
+          # diff against; an absent optional report must not fail the step.
           for f in run.json reading.report.json reading.diff.json; do
-            [ -f "$RUNNER_TEMP/$f" ] && cp "$RUNNER_TEMP/$f" "$RUNNER_TEMP/reports/"
+            if [ -f "$RUNNER_TEMP/$f" ]; then
+              cp "$RUNNER_TEMP/$f" "$RUNNER_TEMP/reports/"
+            fi
           done
 
       - uses: actions/upload-artifact@v4
