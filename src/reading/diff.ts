@@ -528,22 +528,20 @@ export async function diffReading(options: DiffOptions): Promise<DiffReport> {
       .query(
         "with " +
           "b as (" +
-          "  select coalesce(m, '') as m, coalesce(q, '') as q, coalesce(scene, '') as scene, " +
-          "         coalesce(role, '') as role, coalesce(path, '') as path, count(*) as n " +
-          "  from base.links group by 1, 2, 3, 4, 5" +
+          "  select m, q, scene, role, path, count(*) as n " +
+          "  from base.links group by m, q, scene, role, path" +
           "), " +
           "c as (" +
-          "  select coalesce(m, '') as m, coalesce(q, '') as q, coalesce(scene, '') as scene, " +
-          "         coalesce(role, '') as role, coalesce(path, '') as path, count(*) as n " +
-          "  from main.links group by 1, 2, 3, 4, 5" +
+          "  select m, q, scene, role, path, count(*) as n " +
+          "  from main.links group by m, q, scene, role, path" +
           ") " +
           "select " +
-          "  b.m || '/' || b.q || '->' || b.scene || ':' || b.role || " +
-          "    case when b.path <> '' then '@' || b.path else '' end || " +
+          "  coalesce(b.m, '') || '/' || coalesce(b.q, '') || '->' || coalesce(b.scene, '') || ':' || coalesce(b.role, '') || " +
+          "    case when b.path is not null and b.path <> '' then '@' || b.path when b.path is null then '@<null>' else '' end || " +
           "    case when coalesce(c.n, 0) > 0 then ' (' || b.n || '→' || coalesce(c.n, 0) || ')' else '' end as edge, " +
           "  b.n - coalesce(c.n, 0) as dropped " +
           "from b left join c " +
-          "  on c.m=b.m and c.q=b.q and c.scene=b.scene and c.role=b.role and c.path=b.path " +
+          "  on c.m is b.m and c.q is b.q and c.scene is b.scene and c.role is b.role and c.path is b.path " +
           "where coalesce(c.n, 0) < b.n " +
           "order by edge",
       )

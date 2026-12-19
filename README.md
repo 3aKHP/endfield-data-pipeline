@@ -31,7 +31,7 @@ publish   创建 draft Release → 上传资产 → 取消 draft 并标记 Lates
 - **库格式**：清单 `schema` 为 `efdp-reading/v1`，另记提取规则修订 `rules` 和库内 `user_version`。消费端只按受支持的格式和规则判断能否读库，不比较两端的软件版本。
 - **身份**：`snapshot` 只由选中的逻辑资源和提取规则决定。资源重新分块、无关图片更新都不会改变它，也不会触发重新发布。
 - **发现**：标签为 `reading-<资源版本>-r<N>`，每版从 `r1` 起。消费端按资源版本序和数值修订选取，不依赖 Latest，也不依赖发布时间；快照 Release 不标记为 Latest。
-- **修订**：同一资源版本下，选中输入没有变化时短路；发生变化时自动发布停止并输出差异，须确认后以更高的修订发布。已有标签不会被覆盖，首次发布须显式登记。
+- **修订**：同一资源版本下，选中输入与规则均未变化时短路；输入或规则发生变化时自动发布停止并输出差异（exit 2），须确认后以显式更高的修订发布。已有标签不会被覆盖，首次发布须显式登记并通过消费端验收。
 - **范围**：快照只反映构建当次读取的输入，不与历史发布累积合并。
 
 ```bash
@@ -78,7 +78,7 @@ EFDP_VFS_KEY="<64-char-hex>" bun run efdp --workdir work --no-baseline run
 
 - `.github/workflows/ci.yml`：每次 push / PR 自动执行 `typecheck` 与 `bun test`。
 - `.github/workflows/data-pipeline.yml`：每 2 小时自动巡检，有新 `res_version` 时自动解包、校验并发布 Release。需配置 Repository Secret：`EFDP_VFS_KEY`。
-- `.github/workflows/reading-pipeline.yml`：文本快照。每 6 小时定时巡检（`47 */6 * * *`），仅执行 check、build、消费端门禁并上传报告，**定时任务永不自动发布**。正式发布仅允许在 `refs/heads/main` 上通过手动 `workflow_dispatch` 显式设置 `dry_run=false` 且保持 `mcp_ref` 为空（严格锁定工作流中已审核的 `READING_MCP_REF` 40 位提交 SHA），并在 `build` 与 `gate` 均通过后执行；`mcp_ref` 覆盖仅限 `dry_run=true` 试验。已有已发布基线时，`gate` 动态下载上一代 Release 用同一受审 `EndField-MCP` 提交生成当轮基线再执行 `--strict-baseline` 对比（支持 `r1 → r2 → r3` 连续演进），如需放行合法上游删改可通过 PR 在 `approvals/reading/` 新增审批文件并以 `approval_file` 传入，确认同版本再发布则传入更高的 `revision`。需配置 Repository Secret：`EFDP_VFS_KEY` 和 `EFDP_BUNDLE`（容器参数文件的内容）。
+- `.github/workflows/reading-pipeline.yml`：文本快照。每 6 小时定时巡检（`47 */6 * * *`），执行 check、build、消费端门禁与只读生产端差异/审批门禁并上传报告，**定时任务永不自动发布**。正式发布仅允许在 `refs/heads/main` 上通过手动 `workflow_dispatch` 显式设置 `dry_run=false` 且保持 `mcp_ref` 为空（严格锁定工作流中已审核的 `READING_MCP_REF` 40 位提交 SHA），并在 `build` 与 `gate` 均通过后执行；`mcp_ref` 覆盖仅限 `dry_run=true` 试验。已有已发布基线时，`gate` 动态下载上一代 Release 用同一受审 `EndField-MCP` 提交生成当轮基线再执行 `--strict-baseline` 对比（支持 `r1 → r2 → r3` 连续演进），如需放行合法上游删改可通过 PR 在 `approvals/reading/` 新增审批文件并以 `approval_file` 传入，确认同版本再发布则传入更高的 `revision`。需配置 Repository Secret：`EFDP_VFS_KEY` 和 `EFDP_BUNDLE`（容器参数文件的内容）。
 
 ## 致谢
 

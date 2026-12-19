@@ -160,7 +160,7 @@ jobs:
           set -euo pipefail
           args=(--out "$RUNNER_TEMP/reading" --report "$RUNNER_TEMP/run.json")
           if [ -n "$REVISION" ]; then
-            if [[ "$REVISION" == *$'\n'* || "$REVISION" == *$'\r'* || ! "$REVISION" =~ ^[1-9][0-9]*$ ]] || (( 10#$REVISION > 9007199254740991 )); then
+            if [[ "$REVISION" == *$'\n'* || "$REVISION" == *$'\r'* || ! "$REVISION" =~ ^[1-9][0-9]*$ ]] || [ "${#REVISION}" -gt 16 ] || (( 10#$REVISION > 9007199254740991 )); then
               echo "::error::revision must be a positive safe integer, got: $REVISION"
               exit 1
             fi
@@ -365,6 +365,7 @@ jobs:
       - name: Run read-only producer diff and approval gate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASELINE_TAG: ${{ needs.build.outputs.baseline_tag }}
           REGISTER: ${{ inputs.register_baseline }}
           REVISION: ${{ inputs.revision }}
           APPROVAL_SHA256: ${{ needs.build.outputs.approval_sha256 }}
@@ -376,7 +377,10 @@ jobs:
             --dir "$RUNNER_TEMP/candidate/reading"
             --acceptance "$RUNNER_TEMP/acceptance.json"
           )
-          if [ -f "$RUNNER_TEMP/candidate/reading.diff.json" ]; then
+          if [ -n "$BASELINE_TAG" ]; then
+            test -f "$RUNNER_TEMP/candidate/reading.diff.json"
+            args+=(--diff "$RUNNER_TEMP/candidate/reading.diff.json")
+          elif [ -f "$RUNNER_TEMP/candidate/reading.diff.json" ]; then
             args+=(--diff "$RUNNER_TEMP/candidate/reading.diff.json")
           fi
           if [ -n "$APPROVAL_SHA256" ]; then
@@ -387,7 +391,7 @@ jobs:
           fi
           if [ "$REGISTER" = "true" ]; then args+=(--register-baseline); fi
           if [ -n "$REVISION" ]; then
-            if [[ "$REVISION" == *$'\n'* || "$REVISION" == *$'\r'* || ! "$REVISION" =~ ^[1-9][0-9]*$ ]] || (( 10#$REVISION > 9007199254740991 )); then
+            if [[ "$REVISION" == *$'\n'* || "$REVISION" == *$'\r'* || ! "$REVISION" =~ ^[1-9][0-9]*$ ]] || [ "${#REVISION}" -gt 16 ] || (( 10#$REVISION > 9007199254740991 )); then
               echo "::error::revision must be a positive safe integer, got: $REVISION"
               exit 1
             fi
@@ -490,7 +494,7 @@ jobs:
           fi
           if [ "$REGISTER" = "true" ]; then args+=(--register-baseline); fi
           if [ -n "$REVISION" ]; then
-            if [[ "$REVISION" == *$'\n'* || "$REVISION" == *$'\r'* || ! "$REVISION" =~ ^[1-9][0-9]*$ ]] || (( 10#$REVISION > 9007199254740991 )); then
+            if [[ "$REVISION" == *$'\n'* || "$REVISION" == *$'\r'* || ! "$REVISION" =~ ^[1-9][0-9]*$ ]] || [ "${#REVISION}" -gt 16 ] || (( 10#$REVISION > 9007199254740991 )); then
               echo "::error::revision must be a positive safe integer, got: $REVISION"
               exit 1
             fi

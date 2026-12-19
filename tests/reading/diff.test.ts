@@ -223,21 +223,27 @@ describe("reading diff", () => {
         writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
       };
 
-      // Baseline has: two links differing only by path, one link with null path,
-      // and a decoy graph id `dlgXm_fixture_0` that must NOT match `dlg\_m_fixture\_%`.
+      // Baseline has: two links differing only by path, two identical duplicate links,
+      // one link with null path, and a decoy graph id `dlgXm_fixture_0` that must NOT match `dlg\_m_fixture\_%`.
       mutatePkg(baseline, (db) => {
         db.query("insert into links values(?,?,?,?,?)").run("m_fixture", "q1", "dlg_a", "direct", "path/1");
         db.query("insert into links values(?,?,?,?,?)").run("m_fixture", "q1", "dlg_a", "direct", "path/2");
+        db.query("insert into links values(?,?,?,?,?)").run("m_fixture", "q3", "dlg_dup", "direct", "path/dup");
+        db.query("insert into links values(?,?,?,?,?)").run("m_fixture", "q3", "dlg_dup", "direct", "path/dup");
         db.query("insert into links values(?,?,?,?,?)").run("m_fixture", "q2", "dlg_b", "direct", null);
         db.query("insert into graph values(?,?,?,?)").run("dlgXm_fixture_0", "p", "f", '{"nodes":[],"edges":[]}');
       });
 
-      // Candidate: drops path/2 (and adds unrelated link so total links doesn't drop),
-      // drops the null-path link, and turns CharacterTable.json into JSON null.
+      // Candidate: drops path/2, drops 1 of 2 identical dlg_dup links (2->1), replaces
+      // null path with empty string '' on dlg_b (null-safe IS detects removal), adds
+      // unrelated links so total links increases, and turns CharacterTable.json into null.
       mutatePkg(candidate, (db) => {
         db.query("insert into links values(?,?,?,?,?)").run("m_fixture", "q1", "dlg_a", "direct", "path/1");
+        db.query("insert into links values(?,?,?,?,?)").run("m_fixture", "q3", "dlg_dup", "direct", "path/dup");
+        db.query("insert into links values(?,?,?,?,?)").run("m_fixture", "q2", "dlg_b", "direct", "");
         db.query("insert into links values(?,?,?,?,?)").run("m_fixture", "q9", "dlg_z", "direct", "path/9");
         db.query("insert into links values(?,?,?,?,?)").run("m_fixture", "q9", "dlg_z", "direct", "path/10");
+        db.query("insert into links values(?,?,?,?,?)").run("m_fixture", "q9", "dlg_z", "direct", "path/11");
         db.query("insert into graph values(?,?,?,?)").run("dlgXm_fixture_0", "p", "f", '{"nodes":[],"edges":[]}');
         db.query("update resources set data='null' where path='tables/CharacterTable.json'").run();
       });
@@ -254,11 +260,12 @@ describe("reading diff", () => {
       expect(
         report.regressions.some((r) => r.includes("tables/CharacterTable.json lost collection structure")),
       ).toBe(true);
-      // Both path/2 link and nullable-path link are caught with non-null string samples.
-      expect(report.structural.linksRemoved.count).toBe(2);
+      // path/2 drop, 2->1 duplicate multiplicity drop, and NULL->'' path replacement are all caught.
+      expect(report.structural.linksRemoved.count).toBe(3);
       expect(report.structural.linksRemoved.sample.every((s) => typeof s === "string" && s.length > 0)).toBe(true);
       expect(report.structural.linksRemoved.sample.some((s) => s.includes("@path/2"))).toBe(true);
-      expect(report.structural.linksRemoved.sample.some((s) => s.includes("dlg_b"))).toBe(true);
+      expect(report.structural.linksRemoved.sample.some((s) => s.includes("dlg_dup") && s.includes("2→1"))).toBe(true);
+      expect(report.structural.linksRemoved.sample.some((s) => s.includes("dlg_b") && s.includes("@<null>"))).toBe(true);
     } finally {
       rmSync(candidate, { recursive: true, force: true });
       rmSync(baseline, { recursive: true, force: true });

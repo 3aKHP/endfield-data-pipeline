@@ -665,6 +665,8 @@ function verifyDiffBinding(
   const words = diff.words;
   const coverageLocaleCounts = new Map(coverage.locales.map((l) => [l.lang, l.n]));
   const seenLangs = new Set<string>();
+  let wordsBaseSum = 0;
+  let wordsCandSum = 0;
   if (
     !Array.isArray(words) ||
     words.length === 0 ||
@@ -701,8 +703,10 @@ function verifyDiffBinding(
       const surviving = entry.baseline - entry.removed;
       if (surviving + entry.added !== entry.candidate) return true;
       if (entry.changed > surviving || entry.blanked > surviving) return true;
-      const covCount = coverageLocaleCounts.get(entry.lang);
-      if (covCount !== undefined && entry.candidate !== covCount) return true;
+      const covCount = coverageLocaleCounts.get(entry.lang) ?? 0;
+      if (entry.candidate !== covCount) return true;
+      wordsBaseSum += entry.baseline;
+      wordsCandSum += entry.candidate;
       return false;
     })
   ) {
@@ -714,6 +718,17 @@ function verifyDiffBinding(
   if (missingLangs.length > 0) {
     throw new Error(
       `diff report ${diffPath} words section is missing required language(s): ${missingLangs.join(", ")}`,
+    );
+  }
+  for (const [lang, count] of coverageLocaleCounts) {
+    if (count > 0 && !seenLangs.has(lang)) {
+      throw new Error(`diff report ${diffPath} words section omitted coverage locale ${lang}`);
+    }
+  }
+  const wordsTable = tablesMap["words"] as { baseline: number; candidate: number };
+  if (wordsBaseSum !== wordsTable.baseline || wordsCandSum !== wordsTable.candidate) {
+    throw new Error(
+      `diff report ${diffPath} words totals (${wordsBaseSum}→${wordsCandSum}) do not reconcile with tables.words (${wordsTable.baseline}→${wordsTable.candidate})`,
     );
   }
   if (
@@ -748,9 +763,11 @@ function verifyDiffBinding(
     validateSetDiff(diff[table], table, diffPath);
     const setCounts = (diff[table] as { counts: { added: number; removed: number; changed: number } }).counts;
     const tPair = tablesMap[table] as { baseline: number; candidate: number };
+    const surviving = tPair.baseline - setCounts.removed;
     if (
       setCounts.removed > tPair.baseline ||
-      tPair.baseline - setCounts.removed + setCounts.added !== tPair.candidate
+      surviving + setCounts.added !== tPair.candidate ||
+      setCounts.changed > surviving
     ) {
       throw new Error(
         `diff report ${diffPath} ${table} set counts do not reconcile with tables.${table}`,
