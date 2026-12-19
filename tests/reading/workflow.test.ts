@@ -10,7 +10,7 @@ interface GhaContext {
     ref: string;
     event: { inputs: Record<string, string | undefined> };
   };
-  inputs: { dry_run: boolean | null | undefined };
+  inputs: { dry_run: boolean | null | undefined; mcp_ref?: string | null | undefined };
   needs: {
     build: { result: string; outputs: { status: string } };
     gate: { result: string };
@@ -90,23 +90,32 @@ describe("reading-pipeline.yml publish guard", () => {
     expect(perms.jobsWithWrite).toEqual(["publish"]);
   });
 
-  test("forbids negated dry_run and includes shell guard step", () => {
+  test("forbids negated dry_run, locks mcp_ref on publish, and includes shell guard step", () => {
     expect(publishIf).not.toContain("!inputs.dry_run");
+    expect(publishIf).toContain("github.event.inputs.mcp_ref == ''");
+    expect(publishIf).toContain("inputs.mcp_ref == ''");
     expect(yaml).toContain('test "$EVENT_NAME" = "workflow_dispatch"');
     expect(yaml).toContain('test "$REF" = "refs/heads/main"');
     expect(yaml).toContain('test "$DRY_RUN_RAW" = "false"');
+    expect(yaml).toContain('test -z "$MCP_REF_RAW"');
+    expect(yaml).toContain('test "$GATE_MCP_REF" = "$READING_MCP_REF"');
     expect(yaml).toContain('test "$BUILD_RESULT" = "success"');
     expect(yaml).toContain('test "$BUILD_STATUS" = "built"');
     expect(yaml).toContain('test "$GATE_RESULT" = "success"');
+    // Dynamic r1 -> r2 -> r3 baseline derivation and reviewed approval propagation.
+    expect(yaml).toContain('--write-baseline');
+    expect(yaml).toContain('--baseline "$RUNNER_TEMP/prev-baseline.json"');
+    expect(yaml).toContain('--strict-baseline');
+    expect(yaml).toContain('approvals/reading/$APPROVAL_FILE');
   });
 
   const baseAuthorized: GhaContext = {
     github: {
       event_name: "workflow_dispatch",
       ref: "refs/heads/main",
-      event: { inputs: { dry_run: "false" } },
+      event: { inputs: { dry_run: "false", mcp_ref: "" } },
     },
-    inputs: { dry_run: false },
+    inputs: { dry_run: false, mcp_ref: "" },
     needs: {
       build: { result: "success", outputs: { status: "built" } },
       gate: { result: "success" },
@@ -195,6 +204,18 @@ describe("reading-pipeline.yml publish guard", () => {
           build: { result: "failure", outputs: { status: "drift" } },
           gate: { result: "skipped" },
         },
+      },
+      false,
+    ],
+    [
+      "manual publish with custom mcp_ref override is forbidden",
+      {
+        ...baseAuthorized,
+        github: {
+          ...baseAuthorized.github,
+          event: { inputs: { dry_run: "false", mcp_ref: "b".repeat(40) } },
+        },
+        inputs: { dry_run: false, mcp_ref: "b".repeat(40) },
       },
       false,
     ],

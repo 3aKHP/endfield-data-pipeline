@@ -18,7 +18,7 @@ on:
         type: string
         default: "1"
       mark_latest:
-        description: "Mark published release as Latest"
+        description: "Mark published release as Latest (revision 1 is always marked Latest; use this for revision >= 2)"
         type: boolean
         default: false
 
@@ -44,18 +44,23 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EFDP_REPO: ${{ github.repository }}
           EFDP_VFS_KEY: ${{ secrets.EFDP_VFS_KEY }}
+          INPUT_FORCE: ${{ inputs.force }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_REVISION: ${{ inputs.revision }}
+          INPUT_MARK_LATEST: ${{ inputs.mark_latest }}
         run: |
+          set -euo pipefail
           ARGS=("--workdir" "work" "--repo" "$EFDP_REPO")
-          if [ "${{ inputs.force }}" = "true" ]; then
+          if [ "$INPUT_FORCE" = "true" ]; then
             ARGS+=("--force")
           fi
-          if [ "${{ inputs.dry_run }}" != "true" ]; then
+          if [ "$INPUT_DRY_RUN" != "true" ]; then
             ARGS+=("--execute")
           fi
-          if [ -n "${{ inputs.revision }}" ] && [ "${{ inputs.revision }}" != "1" ]; then
-            ARGS+=("--revision" "${{ inputs.revision }}")
+          if [ -n "$INPUT_REVISION" ] && [ "$INPUT_REVISION" != "1" ]; then
+            ARGS+=("--revision" "$INPUT_REVISION")
           fi
-          if [ "${{ inputs.mark_latest }}" = "true" ]; then
+          if [ "$INPUT_MARK_LATEST" = "true" ]; then
             ARGS+=("--latest")
           fi
           bun run src/cli.ts "${ARGS[@]}" run

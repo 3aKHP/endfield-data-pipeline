@@ -16,8 +16,9 @@
 check     官方 HG CN Launcher API 版本与 Table 组索引指纹检测，未变则短路
 fetch     下载并解密 Table .blc → HTTP Range 按需拉取目标文件 → ChaCha20 解密 + MD5 校验 → SparkBuffer 转 JSON
 merge     基线 Release ⊕ 新解包树 → 候选树（历史键保留，新键覆盖/新增）
+story     按需构建 CN 剧情对话场景树（`endfield-story-CN`）
 validate  契约文件、记录数下限、累积非回归、代表性干员与跨表 i18n 探针
-package   产出 endfield-tables.zip + manifest.json（含 SHA-256、指标与指纹）
+package   产出 `endfield-tables.zip`、`endfield-worldview.zip`、`endfield-story-CN.zip` 与 `manifest.json`（含 SHA-256、指标与指纹）
 publish   创建 draft Release → 上传资产 → 取消 draft 并标记 Latest（默认 dry-run）
 ```
 
@@ -46,8 +47,8 @@ bun run efdp reading build --mode installed --out work/installed
 # 比较两个快照包的内容
 bun run efdp reading diff --candidate work/reading --baseline reading-<资源版本>-r1
 
-# 预览发布；加 --execute 才真正执行
-bun run efdp reading publish --dir work/reading --execute
+# 预览发布；加 --execute 才真正执行（需传入消费端验收报告，已有基线时还需传 --diff；可按需附 --approval）
+bun run efdp reading publish --dir work/reading --acceptance work/acceptance.json --diff work/reading.diff.json --execute
 ```
 
 发布分三步：先建立草稿并上传三件资产，再以预发布状态匿名下载并复验，最后转为正式 Release。发现只考虑已发布且非预发布的 Release，因此遵循发现规则的消费端不会选中校验失败的包。
@@ -74,7 +75,7 @@ EFDP_VFS_KEY="<64-char-hex>" bun run efdp --workdir work --no-baseline run
 
 - `.github/workflows/ci.yml`：每次 push / PR 自动执行 `typecheck` 与 `bun test`。
 - `.github/workflows/data-pipeline.yml`：每 2 小时自动巡检，有新 `res_version` 时自动解包、校验并发布 Release。需配置 Repository Secret：`EFDP_VFS_KEY`。
-- `.github/workflows/reading-pipeline.yml`：文本快照。构建任务读取密钥并比对、构建候选包；不带密钥的验收任务按固定的 Endfield-MCP 提交运行消费端验收脚本——手动运行必须以 `mcp_ref` 传入已评审的完整 40 位提交 SHA，计划任务则要求先在工作流中将 `READING_MCP_REF` 设置为已评审提交 SHA 后才能添加（两者都必须是完整提交 SHA，否则验收直接失败）；两者通过后才发布，默认只演练不发布。需配置 Repository Secret：`EFDP_VFS_KEY` 和 `EFDP_BUNDLE`（容器参数文件的内容）。
+- `.github/workflows/reading-pipeline.yml`：文本快照。每 6 小时定时巡检（`47 */6 * * *`），仅执行 check、build、消费端门禁并上传报告，**定时任务永不自动发布**。正式发布仅允许在 `refs/heads/main` 上通过手动 `workflow_dispatch` 显式设置 `dry_run=false` 且保持 `mcp_ref` 为空（严格锁定工作流中已审核的 `READING_MCP_REF` 40 位提交 SHA），并在 `build` 与 `gate` 均通过后执行；`mcp_ref` 覆盖仅限 `dry_run=true` 试验。已有已发布基线时，`gate` 动态下载上一代 Release 用同一受审 `EndField-MCP` 提交生成当轮基线再执行 `--strict-baseline` 对比（支持 `r1 → r2 → r3` 连续演进），如需放行合法上游删改可通过 PR 在 `approvals/reading/` 新增审批文件并以 `approval_file` 传入，确认同版本再发布则传入更高的 `revision`。需配置 Repository Secret：`EFDP_VFS_KEY` 和 `EFDP_BUNDLE`（容器参数文件的内容）。
 
 ## 致谢
 
