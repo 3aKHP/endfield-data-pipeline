@@ -1,9 +1,39 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { Database } from "bun:sqlite";
+import { READING_GZIP_NAME, READING_MANIFEST_NAME } from "../../src/reading/contract.js";
 import { buildFixture } from "../../src/reading/fixture.js";
 import { diffReading } from "../../src/reading/diff.js";
+
+const sha256 = (buf: Buffer): string => createHash("sha256").update(buf).digest("hex");
+
+function writeMutatedWord(dir: string, lang: string, key: string, newBody: string): void {
+  const gzPath = join(dir, READING_GZIP_NAME);
+  const manifestPath = join(dir, READING_MANIFEST_NAME);
+  const dbPath = join(dir, ".mut.sqlite");
+  writeFileSync(dbPath, gunzipSync(readFileSync(gzPath)));
+  const db = new Database(dbPath);
+  try {
+    db.query("update words set body=? where lang=? and k=?").run(newBody, lang, key);
+  } finally {
+    db.close();
+  }
+  const dbBytes = readFileSync(dbPath);
+  const gzBytes = gzipSync(dbBytes);
+  writeFileSync(gzPath, gzBytes);
+  rmSync(dbPath, { force: true });
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+    database: { bytes: number; sha256: string };
+    gzip: { bytes: number; sha256: string };
+  };
+  manifest.database = { bytes: dbBytes.length, sha256: sha256(dbBytes) };
+  manifest.gzip = { bytes: gzBytes.length, sha256: sha256(gzBytes) };
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+}
 
 describe("reading diff", () => {
   test("scopes profile both sides without binding errors", async () => {
@@ -35,6 +65,60 @@ describe("reading diff", () => {
       expect(absent.graphs.counts).toEqual({ added: 0, removed: 0, changed: 0 });
     } finally {
       rmSync(candidate, { recursive: true, force: true });
+      rmSync(baseline, { recursive: true, force: true });
+    }
+  });
+
+  test("clearing a single English line triggers a regression without leaking text", async () => {
+    const fixture = buildFixture();
+    const candidate = mkdtempSync(join(tmpdir(), "efdp-diff-blank-c-"));
+    const baseline = mkdtempSync(join(tmpdir(), "efdp-diff-blank-b-"));
+    try {
+      fixture.write(baseline);
+      fixture.write(candidate);
+      writeMutatedWord(candidate, "EN", "t_fixture_body", "");
+
+      const report = await diffReading({ candidate, baseline, repo: "example/none" });
+      const en = report.words.find((w) => w.lang === "EN")!;
+      expect(en.baseline).toBe(en.candidate);
+      expect(en.removed).toBe(0);
+      expect(en.changed).toBe(1);
+      expect(en.blanked).toBe(1);
+      expect(en.blankedKeys).toEqual(["t_fixture_body"]);
+      expect(report.regressions).toEqual(["words EN blanked (1): t_fixture_body"]);
+      expect(JSON.stringify(report)).not.toContain("Synthetic body");
+    } finally {
+      rmSync(candidate, { recursive: true, force: true });
+      rmSync(baseline, { recursive: true, force: true });
+    }
+  });
+
+  test("whitespace-only replacement is also flagged as blanked; non-empty edit is not", async () => {
+    const fixture = buildFixture();
+    const candidateWs = mkdtempSync(join(tmpdir(), "efdp-diff-ws-"));
+    const candidateEdit = mkdtempSync(join(tmpdir(), "efdp-diff-edit-"));
+    const baseline = mkdtempSync(join(tmpdir(), "efdp-diff-base-"));
+    try {
+      fixture.write(baseline);
+      fixture.write(candidateWs);
+      fixture.write(candidateEdit);
+      writeMutatedWord(candidateWs, "EN", "t_fixture_body", "  \t\n\u00a0\u3000 ");
+      writeMutatedWord(candidateEdit, "EN", "t_fixture_body", "Synthetic body: updated wording");
+
+      const wsReport = await diffReading({ candidate: candidateWs, baseline, repo: "example/none" });
+      const wsEn = wsReport.words.find((w) => w.lang === "EN")!;
+      expect(wsEn.blanked).toBe(1);
+      expect(wsReport.regressions).toEqual(["words EN blanked (1): t_fixture_body"]);
+
+      const editReport = await diffReading({ candidate: candidateEdit, baseline, repo: "example/none" });
+      const editEn = editReport.words.find((w) => w.lang === "EN")!;
+      expect(editEn.changed).toBe(1);
+      expect(editEn.blanked).toBe(0);
+      expect(editEn.blankedKeys).toEqual([]);
+      expect(editReport.regressions).toEqual([]);
+    } finally {
+      rmSync(candidateWs, { recursive: true, force: true });
+      rmSync(candidateEdit, { recursive: true, force: true });
       rmSync(baseline, { recursive: true, force: true });
     }
   });
