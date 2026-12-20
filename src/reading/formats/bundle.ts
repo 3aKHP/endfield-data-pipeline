@@ -16,9 +16,19 @@ export interface BundleParams {
   key: Buffer;
 }
 
+export interface BundleLimits {
+  maxBlocks: number;
+  maxPlainBlock: number;
+}
+
 const PARAMETER_SIZES = { SBOX: 256, IV: 16, XOR: 8, KEY: 16 } as const;
 const MAX_PLAIN_BLOCK = 2 ** 20;
 const MAX_BLOCKS = 128;
+
+export const DEFAULT_BUNDLE_LIMITS: BundleLimits = {
+  maxBlocks: MAX_BLOCKS,
+  maxPlainBlock: MAX_PLAIN_BLOCK,
+};
 
 /** Parse the `EF_BUNDLE_<NAME>=<hex>` lines of a parameter file. */
 export function parseBundleParams(text: string): BundleParams {
@@ -37,7 +47,15 @@ export function parseBundleParams(text: string): BundleParams {
 }
 
 /** Expand the 256-byte XOR stream the container header is masked with. */
-function blockStream(params: BundleParams): Buffer {
+export function createBlockStream(params: BundleParams): Buffer {
+  if (
+    params.sbox.length !== PARAMETER_SIZES.SBOX ||
+    params.iv.length !== PARAMETER_SIZES.IV ||
+    params.xor.length !== PARAMETER_SIZES.XOR ||
+    params.key.length !== PARAMETER_SIZES.KEY
+  ) {
+    throw new Error("invalid bundle parameter lengths");
+  }
   const sub = (v: number): number => params.sbox[v & 255]!;
   const xt = (n: number): number => ((n << 1) ^ (n & 128 ? 283 : 0)) & 255;
   const keys = Buffer.alloc(176);
@@ -82,27 +100,47 @@ function blockStream(params: BundleParams): Buffer {
   return stream;
 }
 
+/** De-obfuscate a masked bundle chunk with `stream` and inflate its LZ4 payload. */
+export function expandBundleChunk(
+  stream: Buffer,
+  b: Buffer,
+  size: number,
+  inverted = false,
+): Buffer {
+  if (stream.length < 256) throw new Error("invalid block stream length");
+  const data = Buffer.from(b);
+  if (data.length <= 256) {
+    for (let i = 0; i < data.length; i++) data[i] = data[i]! ^ stream[i]!;
+  } else {
+    const rows = Math.min(256, data.length >> 4);
+    const width = Math.floor(256 / rows);
+    for (let i = 0; i < rows; i++) {
+      for (let j = 0; j < width; j++) {
+        data[i * 16 + j] = data[i * 16 + j]! ^ stream[i * width + j]!;
+      }
+    }
+  }
+  return unpack(data, size, inverted);
+}
+
 export type PayloadReader = (bundle: Buffer) => Buffer;
 
 /** Build the reader for one set of container parameters. */
-export function createPayloadReader(params: BundleParams): PayloadReader {
-  const stream = blockStream(params);
-
-  function expand(b: Buffer, size: number, inverted = false): Buffer {
-    const data = Buffer.from(b);
-    if (data.length <= 256) {
-      for (let i = 0; i < data.length; i++) data[i] = data[i]! ^ stream[i]!;
-    } else {
-      const rows = Math.min(256, data.length >> 4);
-      const width = Math.floor(256 / rows);
-      for (let i = 0; i < rows; i++) {
-        for (let j = 0; j < width; j++) {
-          data[i * 16 + j] = data[i * 16 + j]! ^ stream[i * width + j]!;
-        }
-      }
-    }
-    return unpack(data, size, inverted);
+export function createPayloadReader(
+  params: BundleParams,
+  limits?: Partial<BundleLimits>,
+): PayloadReader {
+  const maxBlocks = limits?.maxBlocks ?? DEFAULT_BUNDLE_LIMITS.maxBlocks;
+  const maxPlainBlock = limits?.maxPlainBlock ?? DEFAULT_BUNDLE_LIMITS.maxPlainBlock;
+  if (
+    !Number.isInteger(maxBlocks) ||
+    maxBlocks <= 0 ||
+    !Number.isInteger(maxPlainBlock) ||
+    maxPlainBlock < 0
+  ) {
+    throw new Error("invalid bundle limits");
   }
+  const stream = createBlockStream(params);
 
   function rotate(v: number): number {
     return (v >>> 18) | (v << 14);
@@ -118,15 +156,15 @@ export function createPayloadReader(params: BundleParams): PayloadReader {
     const start = (w(10) ^ w(14)) >>> 0 >= 7 ? 48 : 40;
     const packed = length(u(38), u(8));
     const clear = length(u(26), u(32));
-    if (packed > b.length - start || clear > MAX_PLAIN_BLOCK) {
+    if (packed > b.length - start || clear > maxPlainBlock) {
       throw new Error("invalid bundle lengths");
     }
     const at = flags & 128 ? b.length - packed : start;
     const header = b.subarray(at, at + packed);
-    const info = packed === clear ? header : expand(header, clear);
+    const info = packed === clear ? header : expandBundleChunk(stream, header, clear);
     const v = info.readUInt32BE(0) ^ 0x23f77b8a;
     const count = (rotate(v ^ (v << 16)) ^ 0x91ce0a4f) >>> 0;
-    if (!count || count > MAX_BLOCKS || 4 + 10 * count > info.length) {
+    if (!count || count > maxBlocks || 4 + 10 * count > info.length) {
       throw new Error("invalid block count " + count);
     }
     let offset = start + (flags & 128 ? 0 : flags & 512 ? (packed + 15) & ~15 : packed);
@@ -140,13 +178,13 @@ export function createPayloadReader(params: BundleParams): PayloadReader {
       const codec = (read(4) ^ 0x523f ^ (r >>> 2) ^ (r << 14)) & 65535;
       if (
         n > b.length - offset ||
-        size > MAX_PLAIN_BLOCK ||
+        size > maxPlainBlock ||
         !(codec === 5 || (codec === 0 && size === n))
       ) {
         throw new Error("unsupported block " + codec);
       }
       const data = b.subarray(offset, offset + n);
-      chunks.push(codec === 5 ? expand(data, size, true) : data);
+      chunks.push(codec === 5 ? expandBundleChunk(stream, data, size, true) : data);
       offset += n;
     }
     return Buffer.concat(chunks);

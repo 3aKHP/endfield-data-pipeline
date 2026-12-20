@@ -1,0 +1,60 @@
+name: Artwork Publish (Manual Controlled)
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_dir:
+        description: "Path to a verified artwork package directory on the runner"
+        required: true
+        type: string
+      revision:
+        description: "Explicit revision number for content_revision or compaction (leave empty for new_version r1)"
+        required: false
+        default: ""
+        type: string
+      register_baseline:
+        description: "Set true ONLY for the initial r1 artwork release when no baseline exists"
+        required: false
+        default: false
+        type: boolean
+      execute:
+        description: "Set true to perform real 3-stage GitHub Release publication (default: dry-run)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3"
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Verify and publish artwork release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EFDP_REPO: ${{ github.repository }}
+          PKG_DIR: ${{ inputs.package_dir }}
+          REV: ${{ inputs.revision }}
+          REG_BASE: ${{ inputs.register_baseline }}
+          EXEC: ${{ inputs.execute }}
+        run: |
+          set -euo pipefail
+          args=(artwork publish --dir "$PKG_DIR")
+          if [ -n "$REV" ]; then args+=(--revision "$REV"); fi
+          if [ "$REG_BASE" = "true" ]; then args+=(--register-baseline); fi
+          if [ "$EXEC" = "true" ]; then args+=(--execute); fi
+          bun run src/cli.ts "${args[@]}"
