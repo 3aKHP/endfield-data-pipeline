@@ -7,3 +7,6 @@ dist/
 CLAUDE.local.md
 dev/
 .DS_Store
+.venv/
+__pycache__/
+*.pyc

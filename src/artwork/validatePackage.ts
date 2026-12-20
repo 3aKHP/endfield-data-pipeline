@@ -1,0 +1,156 @@
+/** Cross-file invariant validation across manifest, index, and coverage (`efdp-artwork/v1` §4, §5, §7.1). */
+import {
+  ARTWORK_VARIANTS,
+  ArtworkContractError,
+  artworkTag,
+  type ArtworkCoverage,
+  type ArtworkIndex,
+  type ArtworkManifest,
+  type ArtworkPartRecord,
+  type ArtworkVariantName,
+} from "./contract.js";
+
+export function validateArtworkPackage(
+  manifest: ArtworkManifest,
+  index: ArtworkIndex,
+  coverage: ArtworkCoverage,
+): void {
+  if (
+    index.schema !== manifest.schema ||
+    index.rules !== manifest.rules ||
+    index.region !== manifest.region ||
+    index.generation !== manifest.generation
+  ) {
+    throw new ArtworkContractError("index identity fields do not match manifest");
+  }
+  if (
+    coverage.schema !== manifest.schema ||
+    coverage.rules !== manifest.rules ||
+    coverage.region !== manifest.region ||
+    coverage.generation !== manifest.generation ||
+    coverage.selected !== manifest.inputs.selected
+  ) {
+    throw new ArtworkContractError("coverage identity fields do not match manifest");
+  }
+
+  const partMap = new Map<string, ArtworkPartRecord>();
+  for (const part of manifest.parts) {
+    partMap.set(part.sha256, part);
+  }
+
+  const liveMembersByPart = new Map<string, Map<string, { offset: number; bytes: number; sha256: string }>>();
+  for (const part of manifest.parts) {
+    liveMembersByPart.set(part.sha256, new Map());
+  }
+
+  const declaredGroups = new Set(manifest.groups);
+  const groupArtworkCounts = new Map<string, number>();
+  let totalReferences = 0;
+  let charPortrait = 0;
+  let charPotential = 0;
+  const uniqueObjects: Record<ArtworkVariantName, Set<string>> = {
+    preview: new Set(),
+    large: new Set(),
+    original: new Set(),
+  };
+
+  for (const art of index.artworks) {
+    if (!declaredGroups.has(art.group)) {
+      throw new ArtworkContractError(`artwork ${art.id} uses undeclared group ${art.group}`);
+    }
+    groupArtworkCounts.set(art.group, (groupArtworkCounts.get(art.group) ?? 0) + 1);
+    totalReferences += art.references.length;
+    if (art.group === "character") {
+      if (art.kind === "portrait") charPortrait++;
+      else if (art.kind === "potential") charPotential++;
+    }
+
+    for (const variantName of ARTWORK_VARIANTS) {
+      const v = art.variants[variantName];
+      uniqueObjects[variantName].add(v.sha256);
+
+      const part = partMap.get(v.partSha256);
+      if (!part) {
+        throw new ArtworkContractError(
+          `artwork ${art.id} (${variantName}) references unknown partSha256 ${v.partSha256}`,
+        );
+      }
+      if (part.group !== art.group || part.variant !== variantName) {
+        throw new ArtworkContractError(
+          `artwork ${art.id} (${art.group}/${variantName}) points to part with ${part.group}/${part.variant} (cross-group sharing forbidden)`,
+        );
+      }
+      if (v.offset + v.bytes > part.bytes) {
+        throw new ArtworkContractError(
+          `artwork ${art.id} (${variantName}) slice [${v.offset}, ${v.offset + v.bytes}) exceeds part bytes ${part.bytes}`,
+        );
+      }
+
+      const partMembers = liveMembersByPart.get(part.sha256)!;
+      const existing = partMembers.get(v.member);
+      if (existing) {
+        if (existing.offset !== v.offset || existing.bytes !== v.bytes || existing.sha256 !== v.sha256) {
+          throw new ArtworkContractError(
+            `conflicting variant descriptors for ${v.member} in part ${part.sha256}`,
+          );
+        }
+      } else {
+        partMembers.set(v.member, { offset: v.offset, bytes: v.bytes, sha256: v.sha256 });
+      }
+    }
+  }
+
+  for (const group of manifest.groups) {
+    if ((groupArtworkCounts.get(group) ?? 0) === 0) {
+      throw new ArtworkContractError(`declared group ${group} has zero artworks`);
+    }
+  }
+
+  const currentTag = artworkTag(manifest.versions.res, manifest.revision);
+  let newParts = 0;
+  let reusedParts = 0;
+  for (const part of manifest.parts) {
+    const liveCount = liveMembersByPart.get(part.sha256)!.size;
+    if (liveCount !== part.liveMembers) {
+      throw new ArtworkContractError(
+        `part ${part.sha256} liveMembers=${part.liveMembers} does not match index live count ${liveCount}`,
+      );
+    }
+    if (part.releaseTag === currentTag) newParts++;
+    else reusedParts++;
+  }
+
+  if (coverage.totals.artworks !== index.artworks.length) {
+    throw new ArtworkContractError(
+      `coverage.totals.artworks (${coverage.totals.artworks}) != index count (${index.artworks.length})`,
+    );
+  }
+  if (coverage.totals.references !== totalReferences) {
+    throw new ArtworkContractError(
+      `coverage.totals.references (${coverage.totals.references}) != index references (${totalReferences})`,
+    );
+  }
+  for (const variantName of ARTWORK_VARIANTS) {
+    if (coverage.totals.uniqueObjects[variantName] !== uniqueObjects[variantName].size) {
+      throw new ArtworkContractError(
+        `coverage.totals.uniqueObjects.${variantName} mismatch`,
+      );
+    }
+  }
+  if (
+    coverage.totals.parts !== manifest.parts.length ||
+    coverage.totals.newParts !== newParts ||
+    coverage.totals.reusedParts !== reusedParts
+  ) {
+    throw new ArtworkContractError("coverage.totals part counts do not match manifest.parts");
+  }
+  if (
+    coverage.groups.character.artworks !== (groupArtworkCounts.get("character") ?? 0) ||
+    coverage.groups.character.byKind.portrait !== charPortrait ||
+    coverage.groups.character.byKind.potential !== charPotential ||
+    coverage.groups.sns.artworks !== (groupArtworkCounts.get("sns") ?? 0) ||
+    coverage.groups.reading.artworks !== (groupArtworkCounts.get("reading") ?? 0)
+  ) {
+    throw new ArtworkContractError("coverage.groups artwork counts do not match index");
+  }
+}

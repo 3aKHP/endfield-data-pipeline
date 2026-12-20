@@ -1,0 +1,14 @@
+[project]
+name = "efdp-tex-adapter"
+version = "0.1.0"
+description = "Controlled Unity Texture2D decode and deterministic WebP/PNG encode adapter for efdp-artwork/v1"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "Pillow==12.3.0",
+    "UnityPy==1.25.3",
+    "etcpak==0.9.15",
+    "texture2ddecoder==1.0.6",
+]
+
+[tool.uv]
+package = false
