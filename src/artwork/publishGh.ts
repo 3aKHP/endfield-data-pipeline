@@ -106,6 +106,22 @@ interface RawReleaseItem {
   assets?: unknown;
 }
 
+/** Parse GitHub CLI/API JSON preserving exact decimal digits for 64-bit `id`/`databaseId` fields. */
+function parseGhJsonWithExactIds(raw: string): unknown {
+  return JSON.parse(raw, (key: string, value: unknown, context?: { source?: string }) => {
+    if ((key === "id" || key === "databaseId") && typeof value === "number") {
+      if (context?.source && /^\d+$/.test(context.source)) {
+        return context.source;
+      }
+      if (!Number.isSafeInteger(value)) {
+        throw new Error(`unsafe non-string release ${key} cannot be compared losslessly`);
+      }
+      return String(value);
+    }
+    return value;
+  });
+}
+
 function parseReleaseAssets(raw: unknown, label: string, urlKey: "url" | "browser_download_url"): Array<{ name: string; url: string; size?: number }> {
   if (raw === undefined) return [];
   if (!Array.isArray(raw)) {
@@ -142,7 +158,7 @@ export function defaultArtworkPublishDeps(
         "--slurp",
         `repos/${repo}/releases?per_page=100`,
       ]);
-      const raw: unknown = JSON.parse(out);
+      const raw: unknown = parseGhJsonWithExactIds(out);
       if (!Array.isArray(raw)) {
         throw new Error("gh api releases response must be a JSON array");
       }
@@ -222,11 +238,9 @@ export function defaultArtworkPublishDeps(
           // Only delete our exact created draft ID if response id matches and it is still confirmed draft.
           try {
             const checkOut = await gh.run(["api", `repos/${repo}/releases/${encodedId}`]);
-            const checkJson = JSON.parse(checkOut) as Record<string, unknown>;
+            const checkJson = parseGhJsonWithExactIds(checkOut) as Record<string, unknown>;
             const checkId =
-              typeof checkJson.id === "number" || typeof checkJson.id === "string"
-                ? String(checkJson.id)
-                : "";
+              typeof checkJson.id === "string" && /^\d+$/.test(checkJson.id) ? checkJson.id : "";
             if (checkId === releaseId && checkJson.draft === true && checkJson.prerelease === false) {
               await gh.run(["api", "-X", "DELETE", `repos/${repo}/releases/${encodedId}`]);
             }
@@ -297,7 +311,7 @@ export function defaultArtworkPublishDeps(
         if (isGhNotFound(err)) return null;
         throw err;
       }
-      const parsedJson: unknown = JSON.parse(out);
+      const parsedJson: unknown = parseGhJsonWithExactIds(out);
       if (!parsedJson || typeof parsedJson !== "object" || Array.isArray(parsedJson)) {
         throw new Error(`gh release view ${requestedTag} returned non-object JSON`);
       }

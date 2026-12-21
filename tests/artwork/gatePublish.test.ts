@@ -313,19 +313,19 @@ describe("artwork publisher: 3-stage, S6 up_to_date, B1, B3, B5", () => {
         ["api", "-X", "DELETE", `repos/${REPO}/releases/9007199254740993`],
       ]);
 
-      // Transport-level upload failure with mismatched ID in cleanup probe MUST NOT DELETE
+      // Transport-level upload failure with unquoted adjacent 64-bit ID (9007199254740992 vs ...93) MUST NOT DELETE
       const uploadFailCalls: string[][] = [];
       const ghUploadMismatch = defaultArtworkPublishDeps({
         async run(args) {
           uploadFailCalls.push(args);
           if (args[0] === "api" && args[1] === "-X" && args[2] === "POST" && args[3] === `repos/${REPO}/releases`) {
-            return "9007199254740993\n";
+            return "9007199254740992\n";
           }
           if (args.some((a) => a.includes("uploads.github.com"))) {
             throw new Error("upload boom");
           }
-          if (args[0] === "api" && args[1] === `repos/${REPO}/releases/9007199254740993`) {
-            return JSON.stringify({ id: "9007199254740999", draft: true, prerelease: false });
+          if (args[0] === "api" && args[1] === `repos/${REPO}/releases/9007199254740992`) {
+            return '{"id":9007199254740993,"draft":true,"prerelease":false}';
           }
           return "";
         },
@@ -335,8 +335,17 @@ describe("artwork publisher: 3-stage, S6 up_to_date, B1, B3, B5", () => {
       ).rejects.toThrow(/upload boom/);
       expect(uploadFailCalls.some((c) => c.includes("DELETE"))).toBe(false);
       expect(
-        uploadFailCalls.some((c) => c.some((a) => a.includes("releases/9007199254740993/assets?"))),
+        uploadFailCalls.some((c) => c.some((a) => a.includes("releases/9007199254740992/assets?"))),
       ).toBe(true);
+
+      // fetchRelease preserves unquoted adjacent 64-bit databaseId losslessly
+      const ghBigId = defaultArtworkPublishDeps({
+        async run() {
+          return `{"tagName":"${pkg.tag}","isDraft":true,"isPrerelease":false,"databaseId":9007199254740993,"assets":[]}`;
+        },
+      });
+      const bigRel = await ghBigId.fetchRelease(REPO, pkg.tag);
+      expect(bigRel?.databaseId).toBe("9007199254740993");
 
       // Server flips draft -> prerelease, then CLI errors -> NEVER deleteDraft
       const raceStore = makeMemoryStore();
