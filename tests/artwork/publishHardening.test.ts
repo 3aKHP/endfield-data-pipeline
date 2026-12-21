@@ -441,8 +441,8 @@ describe("S1, S2, S3, S4, S7: up_to_date hardening, compaction-to-publish, drift
       const accRpt = writeAcceptanceReport(rptDir, g2);
 
       const origSetPre = store.deps.setPrerelease;
-      store.deps.setPrerelease = async (repo, tag) => {
-        await origSetPre(repo, tag);
+      store.deps.setPrerelease = async (repo, tag, id) => {
+        await origSetPre(repo, tag, id);
         // Simulate a concurrent regular release landing before promoteRegular
         store.releases.set("artwork-initial_1000-1_main_1000-1-r2", {
           tag: "artwork-initial_1000-1_main_1000-1-r2",

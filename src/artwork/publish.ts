@@ -382,12 +382,18 @@ export async function publishArtworkRelease(
       local.uploadFiles,
     );
     createdDraft = true;
-    await deps.setPrerelease(options.repo, local.tag);
+    await deps.setPrerelease(options.repo, local.tag, createdDraftId);
     becamePublic = true;
 
     const pre = await deps.fetchRelease(options.repo, local.tag);
-    if (!pre || pre.isDraft || !pre.isPrerelease) {
-      throw new Error(`release ${local.tag} did not transition to prerelease`);
+    if (
+      !pre ||
+      pre.isDraft ||
+      !pre.isPrerelease ||
+      pre.databaseId === undefined ||
+      String(pre.databaseId) !== String(createdDraftId)
+    ) {
+      throw new Error(`release ${local.tag} did not transition to owned prerelease ${String(createdDraftId)}`);
     }
     await verifyPrereleaseReadback(deps, pre, expectedAssets, local.manifestSha256);
 
@@ -426,10 +432,19 @@ export async function publishArtworkRelease(
       );
     }
 
-    await deps.promoteRegular(options.repo, local.tag);
+    await deps.promoteRegular(options.repo, local.tag, createdDraftId);
     const finalRel = await deps.fetchRelease(options.repo, local.tag);
-    if (!finalRel || finalRel.isDraft || finalRel.isPrerelease || finalRel.isLatest) {
-      throw new Error(`final confirmation failed for ${local.tag} (must be regular and never Latest)`);
+    if (
+      !finalRel ||
+      finalRel.isDraft ||
+      finalRel.isPrerelease ||
+      finalRel.isLatest ||
+      finalRel.databaseId === undefined ||
+      String(finalRel.databaseId) !== String(createdDraftId)
+    ) {
+      throw new Error(
+        `final confirmation failed for ${local.tag} (must be owned regular release ${String(createdDraftId)} and never Latest)`,
+      );
     }
     if (
       finalRel.assets.length !== expectedAssets.size ||

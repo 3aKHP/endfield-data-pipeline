@@ -299,7 +299,8 @@ describe("artwork publisher: 3-stage, S6 up_to_date, B1, B3, B5", () => {
       ).rejects.toThrow(/nothing was removed/i);
       expect(missingIdStore.steps).toEqual(["createDraft"]);
 
-      // Real gh deleteDraft always deletes strictly by numeric ID (never --cleanup-tag)
+      // Real gh deleteDraft always deletes strictly by numeric ID (never --cleanup-tag),
+      // createDraft preserves 64-bit decimal ID strings and binds uploads & cleanup strictly to that ID.
       const recordedDeleteArgs: string[][] = [];
       const ghDel = defaultArtworkPublishDeps({
         async run(args) {
@@ -307,14 +308,41 @@ describe("artwork publisher: 3-stage, S6 up_to_date, B1, B3, B5", () => {
           return "";
         },
       });
-      await ghDel.deleteDraft(REPO, pkg.tag, 777);
-      expect(recordedDeleteArgs).toEqual([["api", "-X", "DELETE", `repos/${REPO}/releases/777`]]);
+      await ghDel.deleteDraft(REPO, pkg.tag, "9007199254740993");
+      expect(recordedDeleteArgs).toEqual([
+        ["api", "-X", "DELETE", `repos/${REPO}/releases/9007199254740993`],
+      ]);
+
+      // Transport-level upload failure with mismatched ID in cleanup probe MUST NOT DELETE
+      const uploadFailCalls: string[][] = [];
+      const ghUploadMismatch = defaultArtworkPublishDeps({
+        async run(args) {
+          uploadFailCalls.push(args);
+          if (args[0] === "api" && args[1] === "-X" && args[2] === "POST" && args[3] === `repos/${REPO}/releases`) {
+            return "9007199254740993\n";
+          }
+          if (args.some((a) => a.includes("uploads.github.com"))) {
+            throw new Error("upload boom");
+          }
+          if (args[0] === "api" && args[1] === `repos/${REPO}/releases/9007199254740993`) {
+            return JSON.stringify({ id: "9007199254740999", draft: true, prerelease: false });
+          }
+          return "";
+        },
+      });
+      await expect(
+        ghUploadMismatch.createDraft(REPO, pkg.tag, "a".repeat(40), "notes", [join(pkg.dir, ARTWORK_FILES.manifest)]),
+      ).rejects.toThrow(/upload boom/);
+      expect(uploadFailCalls.some((c) => c.includes("DELETE"))).toBe(false);
+      expect(
+        uploadFailCalls.some((c) => c.some((a) => a.includes("releases/9007199254740993/assets?"))),
+      ).toBe(true);
 
       // Server flips draft -> prerelease, then CLI errors -> NEVER deleteDraft
       const raceStore = makeMemoryStore();
       const origSetPre = raceStore.deps.setPrerelease;
-      raceStore.deps.setPrerelease = async (repo, tag) => {
-        await origSetPre(repo, tag);
+      raceStore.deps.setPrerelease = async (repo, tag, databaseId) => {
+        await origSetPre(repo, tag, databaseId);
         throw new Error("network reset after server flipped prerelease");
       };
       await expect(

@@ -171,15 +171,21 @@ export function makeMemoryStore() {
       existingTags.add(tag);
       return databaseId;
     },
-    async setPrerelease(_repo, tag) {
+    async setPrerelease(_repo, tag, databaseId) {
       steps.push("setPrerelease");
-      const rel = releases.get(tag)!;
+      const rel = releases.get(tag);
+      if (!rel || String(rel.databaseId) !== String(databaseId)) {
+        throw new Error(`setPrerelease target id ${String(databaseId)} not found`);
+      }
       rel.isDraft = false;
       rel.isPrerelease = true;
     },
-    async promoteRegular(_repo, tag) {
+    async promoteRegular(_repo, tag, databaseId) {
       steps.push("promoteRegular");
-      const rel = releases.get(tag)!;
+      const rel = releases.get(tag);
+      if (!rel || String(rel.databaseId) !== String(databaseId)) {
+        throw new Error(`promoteRegular target id ${String(databaseId)} not found`);
+      }
       rel.isDraft = false;
       rel.isPrerelease = false;
       rel.isLatest = false;

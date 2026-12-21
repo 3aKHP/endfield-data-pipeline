@@ -1,6 +1,7 @@
 /**
  * GitHub CLI transport and safe draft-cleanup helpers for `publishArtworkRelease`.
  */
+import { basename } from "node:path";
 import { runGh } from "../github.js";
 import { downloadAnonymous } from "../reading/download.js";
 import { parseArtworkTag, type ArtworkIndex, type ArtworkManifest } from "./contract.js";
@@ -30,8 +31,8 @@ export interface ArtworkPublishDeps {
     notes: string,
     files: string[],
   ) => Promise<number | string>;
-  setPrerelease: (repo: string, tag: string) => Promise<void>;
-  promoteRegular: (repo: string, tag: string) => Promise<void>;
+  setPrerelease: (repo: string, tag: string, databaseId: number | string) => Promise<void>;
+  promoteRegular: (repo: string, tag: string, databaseId: number | string) => Promise<void>;
   deleteDraft: (repo: string, tag: string, databaseId: number | string) => Promise<void>;
   fetchRelease: (repo: string, tag: string) => Promise<PublishedArtworkRelease | null>;
   tagExists: (repo: string, tag: string) => Promise<boolean>;
@@ -200,25 +201,34 @@ export function defaultArtworkPublishDeps(
       if (!/^\d+$/.test(idOut)) {
         throw new Error(`gh api release create returned invalid release id: ${idOut || "(empty)"}`);
       }
-      const releaseId = Number(idOut);
+      const releaseId = idOut;
+      const encodedId = encodeURIComponent(releaseId);
       if (files.length > 0) {
         try {
-          await gh.run(["release", "upload", tag, "--repo", repo, ...files]);
-        } catch (err) {
-          // Only delete our exact created draft ID if it is still confirmed draft.
-          try {
-            const checkOut = await gh.run([
+          for (const file of files) {
+            const name = encodeURIComponent(basename(file));
+            await gh.run([
               "api",
-              `repos/${repo}/releases/${encodeURIComponent(String(releaseId))}`,
+              "-X",
+              "POST",
+              "-H",
+              "Content-Type: application/octet-stream",
+              `https://uploads.github.com/repos/${repo}/releases/${encodedId}/assets?name=${name}`,
+              "--input",
+              file,
             ]);
+          }
+        } catch (err) {
+          // Only delete our exact created draft ID if response id matches and it is still confirmed draft.
+          try {
+            const checkOut = await gh.run(["api", `repos/${repo}/releases/${encodedId}`]);
             const checkJson = JSON.parse(checkOut) as Record<string, unknown>;
-            if (checkJson.draft === true && checkJson.prerelease === false) {
-              await gh.run([
-                "api",
-                "-X",
-                "DELETE",
-                `repos/${repo}/releases/${encodeURIComponent(String(releaseId))}`,
-              ]);
+            const checkId =
+              typeof checkJson.id === "number" || typeof checkJson.id === "string"
+                ? String(checkJson.id)
+                : "";
+            if (checkId === releaseId && checkJson.draft === true && checkJson.prerelease === false) {
+              await gh.run(["api", "-X", "DELETE", `repos/${repo}/releases/${encodedId}`]);
             }
           } catch {
             // Preserve indeterminate state on cleanup probe failure.
@@ -228,19 +238,30 @@ export function defaultArtworkPublishDeps(
       }
       return releaseId;
     },
-    async setPrerelease(repo, tag) {
-      await gh.run(["release", "edit", tag, "--repo", repo, "--draft=false", "--prerelease"]);
-    },
-    async promoteRegular(repo, tag) {
+    async setPrerelease(repo, _tag, databaseId) {
       await gh.run([
-        "release",
-        "edit",
-        tag,
-        "--repo",
-        repo,
-        "--draft=false",
-        "--prerelease=false",
-        "--latest=false",
+        "api",
+        "-X",
+        "PATCH",
+        `repos/${repo}/releases/${encodeURIComponent(String(databaseId))}`,
+        "-F",
+        "draft=false",
+        "-F",
+        "prerelease=true",
+      ]);
+    },
+    async promoteRegular(repo, _tag, databaseId) {
+      await gh.run([
+        "api",
+        "-X",
+        "PATCH",
+        `repos/${repo}/releases/${encodeURIComponent(String(databaseId))}`,
+        "-F",
+        "draft=false",
+        "-F",
+        "prerelease=false",
+        "-f",
+        "make_latest=false",
       ]);
     },
     async deleteDraft(repo, _tag, databaseId) {
