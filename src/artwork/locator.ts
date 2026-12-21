@@ -30,7 +30,9 @@ export interface ArtworkAssetIndex {
 
 const MANIFEST_MAGIC = 0xff11ff11;
 const MANIFEST_HEADER_BYTES = 156;
-const MANIFEST_MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
+// Real `manifest.hgmmap` is ~53 MiB brotli-compressed (~153 MiB decompressed);
+// cap at 512 MiB for future game growth headroom while still bounding decompression bombs.
+const MANIFEST_MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024;
 const BUNDLE_FILE_PATTERN = /^(main|initial)\/[a-f0-9]{24}\.ab$/i;
 
 function readWideString(b: Buffer, p: number): string {
