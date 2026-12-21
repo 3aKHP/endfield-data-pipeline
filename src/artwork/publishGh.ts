@@ -29,10 +29,10 @@ export interface ArtworkPublishDeps {
     commit: string,
     notes: string,
     files: string[],
-  ) => Promise<void>;
+  ) => Promise<number | string>;
   setPrerelease: (repo: string, tag: string) => Promise<void>;
   promoteRegular: (repo: string, tag: string) => Promise<void>;
-  deleteDraft: (repo: string, tag: string, databaseId?: number | string) => Promise<void>;
+  deleteDraft: (repo: string, tag: string, databaseId: number | string) => Promise<void>;
   fetchRelease: (repo: string, tag: string) => Promise<PublishedArtworkRelease | null>;
   tagExists: (repo: string, tag: string) => Promise<boolean>;
 }
@@ -175,21 +175,58 @@ export function defaultArtworkPublishDeps(
       await download(url, destPath, maxBytes);
     },
     async createDraft(repo, tag, commit, notes, files) {
-      await gh.run([
-        "release",
-        "create",
-        tag,
-        "--repo",
-        repo,
-        "--target",
-        commit,
-        "--title",
-        tag,
-        "--notes",
-        notes,
-        "--draft",
-        ...files,
-      ]);
+      const idOut = (
+        await gh.run([
+          "api",
+          "-X",
+          "POST",
+          `repos/${repo}/releases`,
+          "-f",
+          `tag_name=${tag}`,
+          "-f",
+          `target_commitish=${commit}`,
+          "-f",
+          `name=${tag}`,
+          "-f",
+          `body=${notes}`,
+          "-F",
+          "draft=true",
+          "-F",
+          "prerelease=false",
+          "--jq",
+          ".id",
+        ])
+      ).trim();
+      if (!/^\d+$/.test(idOut)) {
+        throw new Error(`gh api release create returned invalid release id: ${idOut || "(empty)"}`);
+      }
+      const releaseId = Number(idOut);
+      if (files.length > 0) {
+        try {
+          await gh.run(["release", "upload", tag, "--repo", repo, ...files]);
+        } catch (err) {
+          // Only delete our exact created draft ID if it is still confirmed draft.
+          try {
+            const checkOut = await gh.run([
+              "api",
+              `repos/${repo}/releases/${encodeURIComponent(String(releaseId))}`,
+            ]);
+            const checkJson = JSON.parse(checkOut) as Record<string, unknown>;
+            if (checkJson.draft === true && checkJson.prerelease === false) {
+              await gh.run([
+                "api",
+                "-X",
+                "DELETE",
+                `repos/${repo}/releases/${encodeURIComponent(String(releaseId))}`,
+              ]);
+            }
+          } catch {
+            // Preserve indeterminate state on cleanup probe failure.
+          }
+          throw err;
+        }
+      }
+      return releaseId;
     },
     async setPrerelease(repo, tag) {
       await gh.run(["release", "edit", tag, "--repo", repo, "--draft=false", "--prerelease"]);
@@ -206,12 +243,13 @@ export function defaultArtworkPublishDeps(
         "--latest=false",
       ]);
     },
-    async deleteDraft(repo, tag, databaseId) {
-      if (databaseId !== undefined) {
-        await gh.run(["api", "-X", "DELETE", `repos/${repo}/releases/${encodeURIComponent(String(databaseId))}`]);
-        return;
-      }
-      await gh.run(["release", "delete", tag, "--repo", repo, "--yes", "--cleanup-tag"]);
+    async deleteDraft(repo, _tag, databaseId) {
+      await gh.run([
+        "api",
+        "-X",
+        "DELETE",
+        `repos/${repo}/releases/${encodeURIComponent(String(databaseId))}`,
+      ]);
     },
     async tagExists(repo, tag) {
       try {

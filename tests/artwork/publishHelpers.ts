@@ -110,6 +110,7 @@ export function makeMemoryStore() {
   const releases = new Map<string, PublishedArtworkRelease>();
   const filesByUrl = new Map<string, Buffer>();
   const existingTags = new Set<string>();
+  let nextReleaseId = 100;
 
   const publishFixtureIntoStore = (pkg: FixtureCopy, overrides: Partial<PublishedArtworkRelease> = {}) => {
     const names = [
@@ -156,6 +157,7 @@ export function makeMemoryStore() {
         return { name, url, size: buf.length };
       });
       const manifest = parseArtworkManifest(JSON.parse(readFileSync(files[0]!, "utf8")));
+      const databaseId = ++nextReleaseId;
       releases.set(tag, {
         tag,
         res: manifest.versions.res,
@@ -163,9 +165,11 @@ export function makeMemoryStore() {
         isDraft: true,
         isPrerelease: false,
         isLatest: false,
+        databaseId,
         assets,
       });
       existingTags.add(tag);
+      return databaseId;
     },
     async setPrerelease(_repo, tag) {
       steps.push("setPrerelease");
@@ -180,10 +184,13 @@ export function makeMemoryStore() {
       rel.isPrerelease = false;
       rel.isLatest = false;
     },
-    async deleteDraft(_repo, tag) {
-      steps.push("deleteDraft");
-      releases.delete(tag);
-      existingTags.delete(tag);
+    async deleteDraft(_repo, tag, databaseId) {
+      steps.push(`deleteDraft:${String(databaseId)}`);
+      const rel = releases.get(tag);
+      if (rel && String(rel.databaseId) === String(databaseId)) {
+        releases.delete(tag);
+        existingTags.delete(tag);
+      }
     },
     async fetchRelease(_repo, tag) {
       return releases.get(tag) ?? null;

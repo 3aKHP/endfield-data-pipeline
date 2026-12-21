@@ -258,7 +258,57 @@ describe("artwork publisher: 3-stage, S6 up_to_date, B1, B3, B5", () => {
           deps: draftFailStore.deps,
         }),
       ).rejects.toThrow(/transient failure/);
-      expect(draftFailStore.steps).toEqual(["createDraft", "deleteDraft"]);
+      expect(draftFailStore.steps).toEqual(["createDraft", "deleteDraft:101"]);
+
+      // Replacement draft (different databaseId) or missing databaseId MUST NOT trigger deleteDraft
+      const replacedStore = makeMemoryStore();
+      replacedStore.deps.setPrerelease = async (_repo, tag) => {
+        const rel = replacedStore.releases.get(tag)!;
+        rel.databaseId = 999; // Replaced by another publisher's draft
+        throw new Error("setPrerelease failed after concurrent replacement");
+      };
+      await expect(
+        publishArtworkRelease({
+          dir: pkg.dir,
+          repo: REPO,
+          registerBaseline: true,
+          execute: true,
+          buildReportPath: reportPath,
+          acceptanceReportPath: acceptancePath,
+          deps: replacedStore.deps,
+        }),
+      ).rejects.toThrow(/nothing was removed/i);
+      expect(replacedStore.steps).toEqual(["createDraft"]);
+
+      const missingIdStore = makeMemoryStore();
+      missingIdStore.deps.setPrerelease = async (_repo, tag) => {
+        const rel = missingIdStore.releases.get(tag)!;
+        rel.databaseId = undefined;
+        throw new Error("probe omitted databaseId");
+      };
+      await expect(
+        publishArtworkRelease({
+          dir: pkg.dir,
+          repo: REPO,
+          registerBaseline: true,
+          execute: true,
+          buildReportPath: reportPath,
+          acceptanceReportPath: acceptancePath,
+          deps: missingIdStore.deps,
+        }),
+      ).rejects.toThrow(/nothing was removed/i);
+      expect(missingIdStore.steps).toEqual(["createDraft"]);
+
+      // Real gh deleteDraft always deletes strictly by numeric ID (never --cleanup-tag)
+      const recordedDeleteArgs: string[][] = [];
+      const ghDel = defaultArtworkPublishDeps({
+        async run(args) {
+          recordedDeleteArgs.push(args);
+          return "";
+        },
+      });
+      await ghDel.deleteDraft(REPO, pkg.tag, 777);
+      expect(recordedDeleteArgs).toEqual([["api", "-X", "DELETE", `repos/${REPO}/releases/777`]]);
 
       // Server flips draft -> prerelease, then CLI errors -> NEVER deleteDraft
       const raceStore = makeMemoryStore();

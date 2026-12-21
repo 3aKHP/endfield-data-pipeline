@@ -374,7 +374,7 @@ export async function publishArtworkRelease(
   let createdDraftId: number | string | undefined;
   let becamePublic = false;
   try {
-    await deps.createDraft(
+    createdDraftId = await deps.createDraft(
       options.repo,
       local.tag,
       local.manifest.producer.commit,
@@ -382,10 +382,6 @@ export async function publishArtworkRelease(
       local.uploadFiles,
     );
     createdDraft = true;
-    const draftProbe = await deps.fetchRelease(options.repo, local.tag);
-    if (draftProbe?.isDraft && !draftProbe.isPrerelease && draftProbe.databaseId !== undefined) {
-      createdDraftId = draftProbe.databaseId;
-    }
     await deps.setPrerelease(options.repo, local.tag);
     becamePublic = true;
 
@@ -451,10 +447,16 @@ export async function publishArtworkRelease(
       } catch {
         fresh = undefined;
       }
-      const idMatches =
-        createdDraftId === undefined ||
-        (fresh?.databaseId !== undefined && fresh.databaseId === createdDraftId);
-      if (createdDraft && fresh !== null && fresh !== undefined && fresh.isDraft && !fresh.isPrerelease && idMatches) {
+      if (
+        createdDraft &&
+        createdDraftId !== undefined &&
+        fresh !== null &&
+        fresh !== undefined &&
+        fresh.isDraft &&
+        !fresh.isPrerelease &&
+        fresh.databaseId !== undefined &&
+        String(fresh.databaseId) === String(createdDraftId)
+      ) {
         try {
           await deps.deleteDraft(options.repo, local.tag, createdDraftId);
         } catch (cleanupErr) {
