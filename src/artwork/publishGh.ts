@@ -32,7 +32,7 @@ export interface ArtworkPublishDeps {
   ) => Promise<void>;
   setPrerelease: (repo: string, tag: string) => Promise<void>;
   promoteRegular: (repo: string, tag: string) => Promise<void>;
-  deleteDraft: (repo: string, tag: string) => Promise<void>;
+  deleteDraft: (repo: string, tag: string, databaseId?: number | string) => Promise<void>;
   fetchRelease: (repo: string, tag: string) => Promise<PublishedArtworkRelease | null>;
   tagExists: (repo: string, tag: string) => Promise<boolean>;
 }
@@ -206,7 +206,11 @@ export function defaultArtworkPublishDeps(
         "--latest=false",
       ]);
     },
-    async deleteDraft(repo, tag) {
+    async deleteDraft(repo, tag, databaseId) {
+      if (databaseId !== undefined) {
+        await gh.run(["api", "-X", "DELETE", `repos/${repo}/releases/${encodeURIComponent(String(databaseId))}`]);
+        return;
+      }
       await gh.run(["release", "delete", tag, "--repo", repo, "--yes", "--cleanup-tag"]);
     },
     async tagExists(repo, tag) {

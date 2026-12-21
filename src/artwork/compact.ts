@@ -24,7 +24,7 @@ import {
   type ArtworkPartRecord,
   type ArtworkVariantName,
 } from "./contract.js";
-import { evaluateArtworkGate } from "./gate.js";
+import { evaluateArtworkGate, type ArtworkGateVerdict } from "./gate.js";
 import {
   packArtworkRelease,
   writePackedArtworkRelease,
@@ -65,7 +65,9 @@ export interface CompactArtworkOptions {
  * (plus any historical part directories) into fresh `STORE` ZIPs at a higher
  * revision, guaranteeing byte-identical `generation`.
  */
-export function compactArtworkPackage(options: CompactArtworkOptions): PackedArtworkRelease {
+export function compactArtworkPackage(
+  options: CompactArtworkOptions,
+): PackedArtworkRelease & { gate: ArtworkGateVerdict } {
   const t0 = performance.now();
   const baseline = loadLocalBaseline(options.baselineDir);
   if (options.revision <= baseline.manifest.revision) {
@@ -186,5 +188,5 @@ export function compactArtworkPackage(options: CompactArtworkOptions): PackedArt
     writePrivateJsonReport(options.reportPath, report);
   }
 
-  return packed;
+  return { ...packed, gate };
 }

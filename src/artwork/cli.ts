@@ -234,7 +234,8 @@ export async function runArtworkCli(argv: readonly string[]): Promise<number> {
         process.stdout.write(
           `${JSON.stringify(
             {
-              ok: true,
+              ok: packed.gate.ok,
+              exitCode: packed.gate.exitCode,
               tag: packed.tag,
               generation: packed.manifest.generation,
               manifestSha256: packed.manifestSha256,
@@ -245,7 +246,7 @@ export async function runArtworkCli(argv: readonly string[]): Promise<number> {
             2,
           )}\n`,
         );
-        return EXIT_OK;
+        return packed.gate.exitCode;
       }
 
       case "publish": {

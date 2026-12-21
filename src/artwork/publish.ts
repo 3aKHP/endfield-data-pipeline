@@ -55,7 +55,7 @@ export interface PublishArtworkOptions {
   buildReportPath?: string;
   acceptanceReportPath?: string;
   requireAcceptance?: boolean;
-  /** Verify reused historical parts via anonymous download on prerelease read-back (default true). */
+  /** Verify reused historical parts via anonymous download & physical ZIP check (always enforced on --execute). */
   verifyHistoricalAnonymous?: boolean;
   deps?: ArtworkPublishDeps;
 }
@@ -110,7 +110,11 @@ export async function publishArtworkRelease(
     }
   }
 
-  // S1/S6: Identical version, generation, and buildFingerprint short-circuits ONLY if gate passes.
+  // S1/S6: Identical version, generation, and buildFingerprint short-circuits ONLY if gate and
+  // mandatory execution verification checks pass.
+  const regularByTag = new Map(
+    releases.filter((r) => !r.isDraft && !r.isPrerelease).map((r) => [r.tag, r]),
+  );
   if (
     baseline &&
     local.manifest.publishKind !== "compaction" &&
@@ -119,7 +123,17 @@ export async function publishArtworkRelease(
     local.manifest.buildFingerprint === baseline.manifest.buildFingerprint
   ) {
     const noopDiff = diffArtworkIndexes(local.index, baseline);
-    const noopGate = evaluateArtworkGate(local.manifest, local.coverage, {
+    const noopCoverage = {
+      ...local.coverage,
+      diff: {
+        ...local.coverage.diff,
+        addedIds: noopDiff.addedIds.length,
+        removedIds: noopDiff.removedIds.length,
+        changedObjectIds: noopDiff.changedObjectIds.length,
+        changedBindingIds: noopDiff.changedBindingIds.length,
+      },
+    };
+    const noopGate = evaluateArtworkGate(local.manifest, noopCoverage, {
       baseline,
       approvedRemovedIds: options.approvedRemovedIds,
       removedIds: noopDiff.removedIds,
@@ -130,6 +144,56 @@ export async function publishArtworkRelease(
         local.manifestSha256,
         [...noopGate.hardFailures, ...noopGate.reviewRequired].join("; "),
         noopGate.exitCode,
+      );
+    }
+    if (options.execute || options.verifyHistoricalAnonymous === true) {
+      const histCheckNoop = await verifyHistoricalParts(
+        deps,
+        local.tag,
+        local.manifest.parts,
+        regularByTag,
+        baseline,
+      );
+      if (histCheckNoop.error !== null) {
+        return refused(local.tag, local.manifestSha256, histCheckNoop.error);
+      }
+      try {
+        await verifyHistoricalAnonymousDownloads(deps, histCheckNoop.refs, local.index);
+      } catch (err) {
+        return refused(
+          local.tag,
+          local.manifestSha256,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+    const rerunTarget = {
+      tag: local.tag,
+      generation: local.manifest.generation,
+      manifestSha256: local.manifestSha256,
+      publishKind: local.manifest.publishKind,
+      buildFingerprint: local.manifest.buildFingerprint,
+      baselineTag: local.coverage.diff.baselineTag,
+      baselineManifestSha256: local.coverage.diff.baselineManifestSha256,
+    };
+    if (options.buildReportPath) {
+      const err = verifyBuildReportBinding(options.buildReportPath, rerunTarget);
+      if (err) return refused(local.tag, local.manifestSha256, err);
+    } else if (options.execute) {
+      return refused(
+        local.tag,
+        local.manifestSha256,
+        "--build-report is required when publishing with --execute",
+      );
+    }
+    if (options.acceptanceReportPath) {
+      const err = verifyAcceptanceReportBinding(options.acceptanceReportPath, rerunTarget);
+      if (err) return refused(local.tag, local.manifestSha256, err);
+    } else if (options.execute || options.requireAcceptance) {
+      return refused(
+        local.tag,
+        local.manifestSha256,
+        "--acceptance is required when publishing with --execute",
       );
     }
     return {
@@ -150,9 +214,6 @@ export async function publishArtworkRelease(
   }
 
   // B5: Authenticate every reused historical part against its published release & manifest.
-  const regularByTag = new Map(
-    releases.filter((r) => !r.isDraft && !r.isPrerelease).map((r) => [r.tag, r]),
-  );
   const histCheck = await verifyHistoricalParts(
     deps,
     local.tag,
@@ -229,20 +290,11 @@ export async function publishArtworkRelease(
     explicitRevision: options.revision,
     registerBaseline: options.registerBaseline,
   });
-  if (!verdict.ok) {
-    if (verdict.shortCircuit) {
-      return {
-        status: "up_to_date",
-        exitCode: EXIT_OK,
-        tag: local.tag,
-        manifestSha256: local.manifestSha256,
-        reason: verdict.reason,
-      };
-    }
+  if (!verdict.ok && !verdict.shortCircuit) {
     return refused(local.tag, local.manifestSha256, verdict.reason);
   }
 
-  // B1 / §7.3: 4-way digest binding on build report and optional acceptance report.
+  // B1 / §7.3: Mandatory 4-way digest binding on build report and acceptance report.
   const bindingTarget = {
     tag: local.tag,
     generation: local.manifest.generation,
@@ -287,6 +339,16 @@ export async function publishArtworkRelease(
     }
   }
 
+  if (!verdict.ok && verdict.shortCircuit) {
+    return {
+      status: "up_to_date",
+      exitCode: EXIT_OK,
+      tag: local.tag,
+      manifestSha256: local.manifestSha256,
+      reason: verdict.reason,
+    };
+  }
+
   if (!options.execute) {
     return { status: "dry_run", exitCode: EXIT_OK, tag: local.tag, manifestSha256: local.manifestSha256 };
   }
@@ -309,6 +371,7 @@ export async function publishArtworkRelease(
   ]);
 
   let createdDraft = false;
+  let createdDraftId: number | string | undefined;
   let becamePublic = false;
   try {
     await deps.createDraft(
@@ -319,6 +382,10 @@ export async function publishArtworkRelease(
       local.uploadFiles,
     );
     createdDraft = true;
+    const draftProbe = await deps.fetchRelease(options.repo, local.tag);
+    if (draftProbe?.isDraft && !draftProbe.isPrerelease && draftProbe.databaseId !== undefined) {
+      createdDraftId = draftProbe.databaseId;
+    }
     await deps.setPrerelease(options.repo, local.tag);
     becamePublic = true;
 
@@ -327,6 +394,25 @@ export async function publishArtworkRelease(
       throw new Error(`release ${local.tag} did not transition to prerelease`);
     }
     await verifyPrereleaseReadback(deps, pre, expectedAssets, local.manifestSha256);
+
+    // B4/B5: Revalidate reused historical release status and anonymous assets during prerelease read-back.
+    if (histCheck.refs.length > 0) {
+      const prereleaseList = await deps.listReleases(options.repo);
+      const prereleaseRegularByTag = new Map(
+        prereleaseList.filter((r) => !r.isDraft && !r.isPrerelease).map((r) => [r.tag, r]),
+      );
+      const prereleaseHist = await verifyHistoricalParts(
+        deps,
+        local.tag,
+        local.manifest.parts,
+        prereleaseRegularByTag,
+        baseline,
+      );
+      if (prereleaseHist.error !== null) {
+        throw new Error(`prerelease historical part recheck failed: ${prereleaseHist.error}`);
+      }
+      await verifyHistoricalAnonymousDownloads(deps, prereleaseHist.refs, local.index);
+    }
 
     // S3: Re-check newest regular release right before promoting to catch concurrent baseline drift.
     const driftErr = await verifyBaselineUnchanged(
@@ -365,9 +451,12 @@ export async function publishArtworkRelease(
       } catch {
         fresh = undefined;
       }
-      if (createdDraft && fresh !== null && fresh !== undefined && fresh.isDraft && !fresh.isPrerelease) {
+      const idMatches =
+        createdDraftId === undefined ||
+        (fresh?.databaseId !== undefined && fresh.databaseId === createdDraftId);
+      if (createdDraft && fresh !== null && fresh !== undefined && fresh.isDraft && !fresh.isPrerelease && idMatches) {
         try {
-          await deps.deleteDraft(options.repo, local.tag);
+          await deps.deleteDraft(options.repo, local.tag, createdDraftId);
         } catch (cleanupErr) {
           const cleanupReason = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
           throw new Error(

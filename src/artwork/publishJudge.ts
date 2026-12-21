@@ -32,6 +32,12 @@ export function judgeArtworkPublication(
     };
   }
   const tag = artworkTag(manifest.versions.res, manifest.revision);
+  if (rankArtworkResVersion(manifest.versions.res) === null) {
+    return {
+      ok: false,
+      reason: `candidate resource version "${manifest.versions.res}" is unrankable and cannot be published`,
+    };
+  }
   if (!newest) {
     if (!options.registerBaseline) {
       return {

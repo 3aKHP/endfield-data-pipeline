@@ -172,6 +172,21 @@ export function buildArtworkPlan(inputs: ArtworkPlanInputs): ArtworkPlan {
   }
 
   const knownCharIdsForPosters = new Set(allKnownCharIds);
+  // Pass 1 (B6): collect character IDs independently established by explicit
+  // prefix/suffix poster filenames before resolving ambiguous bare filenames.
+  for (const item of posterFiles) {
+    const baseName = item.assetPath.split("/").at(-1) ?? "";
+    if (
+      inputs.eligibility.excludedPosterFiles.has(baseName) ||
+      excludedPostersLower.has(baseName.toLowerCase())
+    ) {
+      continue;
+    }
+    const prelim = extractPosterCharAndStem(baseName, knownCharIdsForPosters);
+    if (prelim) {
+      knownCharIdsForPosters.add(prelim.charId);
+    }
+  }
   const postersByChar = new Map<
     string,
     Array<{ assetPath: string; bundleFile: string; stem: string }>
