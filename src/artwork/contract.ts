@@ -22,6 +22,7 @@ export {
   ARTWORK_MEMBER_PATTERN,
   ARTWORK_PART_MAX_BYTES,
   ARTWORK_PART_MAX_MEMBERS,
+  ZIP_LOCAL_HEADER_FIXED_BYTES,
   StoreZipError,
   buildStoreZip,
   parseMemberPath,
@@ -53,6 +54,20 @@ export const ARTWORK_INDEX_MAX_BYTES = 64 * 1024 * 1024;
 export const ARTWORK_GROUP_PATTERN = /^[a-z][a-z0-9_]{0,31}$/;
 export const ARTWORK_INITIAL_GROUPS = ["character", "sns", "reading"] as const;
 export type ArtworkInitialGroup = (typeof ARTWORK_INITIAL_GROUPS)[number];
+export const ARTWORK_PART_ASSET_PATTERN =
+  /^artwork-part-([a-z][a-z0-9_]{0,31})-(preview|large|original)-([a-f0-9]{16,64})\.zip$/;
+export const ARTWORK_INDEX_GROUP_ID_PATTERN = /^[0-9A-F]{8}$/;
+export const ARTWORK_MATCHED_INDEX_GROUPS = [
+  "42A8FCA6",
+  "D6E622F7",
+  "1CDDBF1F",
+  "7064D8E2",
+  "0CE8FA57",
+] as const;
+
+export function partBucketKey(group: string, variant: ArtworkVariantName, sha256: string): string {
+  return `${group}:${variant}:${sha256}`;
+}
 
 export const ARTWORK_VARIANTS = ["preview", "large", "original"] as const;
 export type ArtworkVariantName = (typeof ARTWORK_VARIANTS)[number];

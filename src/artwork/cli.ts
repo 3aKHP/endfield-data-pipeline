@@ -5,7 +5,7 @@ import { DEFAULT_REPO } from "../config.js";
 import { parseArguments, requireOption, type Arguments } from "../reading/config.js";
 import { EXIT_ERROR, EXIT_OK } from "../reading/exit.js";
 import { buildArtworkPackage, compactArtworkPackage } from "./build.js";
-import type { ArtworkPublishKind, ArtworkVersions } from "./contract.js";
+import type { ArtworkVersions } from "./contract.js";
 import { publishArtworkRelease, verifyLocalArtworkDir } from "./publish.js";
 
 const USAGE = `Usage: efdp artwork <command> [options]
@@ -35,6 +35,10 @@ Commands:
   publish  Publish a verified artwork package (dry-run unless --execute)
              --dir <dir>                    artwork package directory
              [--execute]                    perform 3-stage release (draft -> prerelease -> regular)
+             [--build-report <file>]        bound build report JSON (required with --execute)
+             [--acceptance <file>]          bound acceptance report JSON
+             [--require-acceptance]         require --acceptance when --execute is set
+             [--approve-removed <ids>]      comma-separated or repeatable approved removed artwork IDs
              [--revision <N>]               explicit revision for content_revision/compaction
              [--register-baseline]          required for the initial r1 release
              [--repo <owner/name>]          release repository (default ${DEFAULT_REPO})
@@ -58,6 +62,8 @@ const ARTWORK_VALUE_OPTIONS = new Set([
   "dir",
   "parts-dirs",
   "repo",
+  "build-report",
+  "acceptance",
 ]);
 
 function parsePositiveInt(raw: string | undefined, name: string, fallback?: number): number {
@@ -70,6 +76,52 @@ function parsePositiveInt(raw: string | undefined, name: string, fallback?: numb
     throw new Error(`--${name} must be a positive integer`);
   }
   return n;
+}
+
+function parseBuildPublishKind(raw: string | undefined): "new_version" | "content_revision" {
+  const value = raw ?? "new_version";
+  if (value === "new_version" || value === "content_revision") {
+    return value;
+  }
+  if (value === "compaction") {
+    throw new Error(
+      '--publish-kind "compaction" is forbidden on "efdp artwork build"; use "efdp artwork compact" instead',
+    );
+  }
+  throw new Error(`invalid --publish-kind "${value}"; expected "new_version" or "content_revision"`);
+}
+
+function extractRepeatableCsvOption(
+  argv: readonly string[],
+  name: string,
+): { values: string[]; remaining: string[] } {
+  const flag = `--${name}`;
+  const prefix = `${flag}=`;
+  const values: string[] = [];
+  const remaining: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === flag) {
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("--")) {
+        throw new Error(`${flag} requires a value`);
+      }
+      const parts = next.split(",").map((s) => s.trim()).filter(Boolean);
+      if (parts.length === 0) throw new Error(`${flag} requires at least one artwork ID`);
+      values.push(...parts);
+      i++;
+      continue;
+    }
+    if (arg.startsWith(prefix)) {
+      const raw = arg.slice(prefix.length);
+      const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
+      if (parts.length === 0) throw new Error(`${flag} requires at least one artwork ID`);
+      values.push(...parts);
+      continue;
+    }
+    remaining.push(arg);
+  }
+  return { values, remaining };
 }
 
 function deriveVersions(args: Arguments): ArtworkVersions {
@@ -87,8 +139,11 @@ function deriveVersions(args: Arguments): ArtworkVersions {
 
 export async function runArtworkCli(argv: readonly string[]): Promise<number> {
   let args: Arguments;
+  let approvedRemoved: string[];
   try {
-    args = parseArguments(argv, ARTWORK_VALUE_OPTIONS);
+    const extracted = extractRepeatableCsvOption(argv, "approve-removed");
+    approvedRemoved = extracted.values;
+    args = parseArguments(extracted.remaining, ARTWORK_VALUE_OPTIONS);
   } catch (err) {
     process.stderr.write(`efdp artwork: ${err instanceof Error ? err.message : String(err)}\n`);
     return EXIT_ERROR;
@@ -106,7 +161,8 @@ export async function runArtworkCli(argv: readonly string[]): Promise<number> {
         const outDir = requireOption(args, "out");
         const vfsRoot = args.options["vfs-root"] ?? process.env.EF_ROOT;
         if (!vfsRoot) throw new Error("missing --vfs-root or EF_ROOT");
-        const publishKind = (args.options["publish-kind"] ?? "new_version") as ArtworkPublishKind;
+        const publishKind = parseBuildPublishKind(args.options["publish-kind"]);
+        const reportPath = args.options.report;
         const { report } = await buildArtworkPackage({
           vfsRoot,
           outDir,
@@ -116,9 +172,24 @@ export async function runArtworkCli(argv: readonly string[]): Promise<number> {
           baselineDir: args.options["baseline-dir"],
           readingSnapshot: args.options["reading-snapshot"] ?? null,
           eligibilityPath: args.options.eligibility,
-          reportPath: args.options.report,
+          reportPath,
+          approvedRemovedIds: approvedRemoved.length > 0 ? new Set(approvedRemoved) : undefined,
         });
-        process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+        // B7: Emit ONLY an aggregate public summary to stdout (never private diagnostics).
+        const publicSummary = {
+          tag: report.tag,
+          generation: report.generation,
+          manifestSha256: report.manifestSha256,
+          outDir,
+          totals: report.totals,
+          skippedSummary: report.skippedSummary,
+          gate: {
+            ok: report.gate.ok,
+            exitCode: report.gate.exitCode,
+          },
+          reportWritten: Boolean(reportPath),
+        };
+        process.stdout.write(`${JSON.stringify(publicSummary, null, 2)}\n`);
         return report.gate.exitCode;
       }
 
@@ -185,9 +256,13 @@ export async function runArtworkCli(argv: readonly string[]): Promise<number> {
           execute: args.flags.has("execute"),
           revision,
           registerBaseline: args.flags.has("register-baseline"),
+          approvedRemovedIds: approvedRemoved.length > 0 ? new Set(approvedRemoved) : undefined,
+          buildReportPath: args.options["build-report"],
+          acceptanceReportPath: args.options.acceptance,
+          requireAcceptance: args.flags.has("require-acceptance"),
         });
         process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-        return result.status === "refused" ? EXIT_ERROR : EXIT_OK;
+        return result.exitCode;
       }
 
       default:

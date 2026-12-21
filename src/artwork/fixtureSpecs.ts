@@ -7,6 +7,12 @@ import {
   type ArtworkSubject,
 } from "./contract.js";
 
+/**
+ * Simulated encoder metadata for zero-Python contract fixtures.
+ * Note: Synthetic fixtures encode solid test PNG/WebP blobs via pure-TS helpers
+ * (`syntheticImage.ts`) so contract tests stay zero-dependency and deterministic;
+ * production encoder determinism is verified separately via `tools/tex-adapter/check_env.py`.
+ */
 export const FIXTURE_ENCODER: ArtworkEncoderMeta = {
   adapter: "efdp-tex-adapter/1",
   runtime: "linux-x64",
@@ -50,12 +56,12 @@ export interface SyntheticArtworkSpec {
 
 export function fixtureIndexDigests(seed: string): Record<string, string> {
   return {
-    Table: sha256Hex(`${seed}:Table`),
-    JsonData: sha256Hex(`${seed}:JsonData`),
-    ExtendData: sha256Hex(`${seed}:ExtendData`),
-    BundleManifest: sha256Hex(`${seed}:BundleManifest`),
-    Bundle: sha256Hex(`${seed}:Bundle`),
-    InitBundle: sha256Hex(`${seed}:InitBundle`),
+    "42A8FCA6": sha256Hex(`${seed}:42A8FCA6`),
+    "775A31D1": sha256Hex(`${seed}:775A31D1`),
+    D6E622F7: sha256Hex(`${seed}:D6E622F7`),
+    "1CDDBF1F": sha256Hex(`${seed}:1CDDBF1F`),
+    "7064D8E2": sha256Hex(`${seed}:7064D8E2`),
+    "0CE8FA57": sha256Hex(`${seed}:0CE8FA57`),
   };
 }
 

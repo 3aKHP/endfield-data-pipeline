@@ -10,7 +10,8 @@
 import { compareCodeUnits, crc32, hasValidImageMagic, sha256Hex } from "./canonical.js";
 
 export const ARTWORK_PART_MAX_BYTES = 512 * 1024 * 1024;
-export const ARTWORK_PART_MAX_MEMBERS = 65535;
+export const ARTWORK_PART_MAX_MEMBERS = 65534;
+export const ZIP_LOCAL_HEADER_FIXED_BYTES = 30;
 export const ARTWORK_MEMBER_PATTERN =
   /^objects\/([0-9a-f]{2})\/([0-9a-f]{64})\.(webp|png)$/;
 
@@ -20,7 +21,7 @@ const EOCD_SIG = 0x06054b50;
 const ZIP_VERSION = 20;
 const ZIP_MOD_TIME = 0x0000;
 const ZIP_MOD_DATE = 0x0021; // 1980-01-01 00:00:00
-const LFH_FIXED_BYTES = 30;
+const LFH_FIXED_BYTES = ZIP_LOCAL_HEADER_FIXED_BYTES;
 const CD_FIXED_BYTES = 46;
 const EOCD_FIXED_BYTES = 22;
 

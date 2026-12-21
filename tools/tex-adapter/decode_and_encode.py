@@ -11,13 +11,10 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import socket
 import sys
 from typing import Any, MutableMapping
-
-from PIL import Image, features
-import UnityPy
-from UnityPy.enums import TextureFormat
 
 SAFE_ENV_KEYS: frozenset[str] = frozenset(
     {
@@ -34,24 +31,6 @@ SAFE_ENV_KEYS: frozenset[str] = frozenset(
 
 MAX_IMAGE_PIXELS: int = 67_108_864  # 8192 x 8192 hard cap
 
-EXPECTED_VERSIONS: dict[str, str] = {
-    "unitypy": "1.25.3",
-    "texture2ddecoder": "1.0.6",
-    "pillow": "12.3.0",
-}
-
-PREVIEW_MAX_EDGE = 256
-LARGE_MAX_EDGE = 1024
-
-
-class AdapterJobError(Exception):
-    """Structured per-job failure with a contract-defined errorCode."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-
 
 def _blocked_network(*_args: Any, **_kwargs: Any) -> Any:
     raise RuntimeError("network disabled in tex-adapter")
@@ -66,14 +45,51 @@ def scrub_environment(env: MutableMapping[str, str] | None = None) -> None:
 
 
 def disable_networking() -> None:
-    """Disable outbound TCP/socket connections inside the adapter process."""
+    """Disable outbound TCP/UDP/DNS socket operations inside the adapter process."""
     socket.create_connection = _blocked_network  # type: ignore[assignment]
+    socket.getaddrinfo = _blocked_network  # type: ignore[assignment]
     socket.socket.connect = _blocked_network  # type: ignore[method-assign]
     socket.socket.connect_ex = _blocked_network  # type: ignore[method-assign]
+    socket.socket.sendto = _blocked_network  # type: ignore[method-assign]
+    if hasattr(socket.socket, "sendmsg"):
+        socket.socket.sendmsg = _blocked_network  # type: ignore[method-assign]
+
+
+# Apply env scrubbing and socket blocking BEFORE importing third-party native modules.
+scrub_environment()
+disable_networking()
+
+from PIL import Image, features  # noqa: E402
+import UnityPy  # noqa: E402
+from UnityPy.enums import TextureFormat  # noqa: E402
+
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+EXPECTED_VERSIONS: dict[str, str] = {
+    "unitypy": "1.25.3",
+    "texture2ddecoder": "1.0.6",
+    "pillow": "12.3.0",
+}
+
+PREVIEW_MAX_EDGE = 256
+LARGE_MAX_EDGE = 1024
+M_RECT_TOLERANCE_PX = 0.5
+
+ObjKey = tuple[int, int]
+_DRIVE_PREFIX_RE = re.compile(r"^[a-zA-Z]:")
+
+
+class AdapterJobError(Exception):
+    """Structured per-job failure with a contract-defined errorCode."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
 
 
 def harden_process() -> None:
-    """Apply startup sandboxing: scrub env, block sockets, cap decoded pixels."""
+    """Apply idempotent sandboxing: scrub env, block sockets, cap decoded pixels."""
     scrub_environment()
     disable_networking()
     Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
@@ -238,15 +254,95 @@ def _iter_container_entries(bundle: Any) -> list[tuple[str, Any]]:
     return entries
 
 
+def _object_file_scope(obj: Any) -> int:
+    af = getattr(obj, "assets_file", None)
+    return id(af) if af is not None else 0
+
+
+def _collect_container_nodes(env: Any) -> dict[str, Any]:
+    """Collect validated leaf resource nodes inside the current UnityFS container."""
+    nodes: dict[str, Any] = {}
+    visited: set[int] = set()
+
+    def walk(name: str, item: Any, is_root: bool) -> None:
+        if item is None or id(item) in visited:
+            return
+        visited.add(id(item))
+        nested = getattr(item, "files", None)
+        if isinstance(nested, dict) and nested:
+            for child_name, child in nested.items():
+                walk(str(child_name), child, False)
+            return
+        if not is_root or not isinstance(nested, dict):
+            base = name.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+            if base:
+                nodes[base] = item
+
+    files = getattr(env, "files", None)
+    if isinstance(files, dict):
+        for name, entry in files.items():
+            walk(str(name), entry, True)
+    return nodes
+
+
+def _validate_stream_data(env: Any, texture: Any) -> None:
+    """Reject Texture2D m_StreamData referencing external or missing sidecar resources."""
+    stream_data = getattr(texture, "m_StreamData", None)
+    if stream_data is None:
+        return
+    raw_path = getattr(stream_data, "path", None)
+    if raw_path is None:
+        return
+    path_str = str(raw_path).strip()
+    if not path_str:
+        return
+
+    norm = path_str.replace("\\", "/")
+    if norm.startswith("/") or _DRIVE_PREFIX_RE.match(norm):
+        raise AdapterJobError(
+            "external_dependency",
+            f"Texture2D m_StreamData path is an absolute host path: {path_str!r}",
+        )
+    segments = [seg for seg in norm.split("/") if seg]
+    if any(seg == ".." for seg in segments):
+        raise AdapterJobError(
+            "external_dependency",
+            f"Texture2D m_StreamData path contains traversal: {path_str!r}",
+        )
+    basename = segments[-1].lower() if segments else ""
+    container_nodes = _collect_container_nodes(env)
+    if not basename or basename not in container_nodes:
+        raise AdapterJobError(
+            "external_dependency",
+            f"Texture2D m_StreamData references resource outside UnityFS container: {path_str!r}",
+        )
+
+    try:
+        offset = int(getattr(stream_data, "offset", 0) or 0)
+        size = int(getattr(stream_data, "size", 0) or 0)
+    except (TypeError, ValueError) as exc:
+        raise AdapterJobError("decode_error", f"Invalid m_StreamData offset/size: {exc}") from exc
+    if offset < 0 or size < 0:
+        raise AdapterJobError("decode_error", f"Negative m_StreamData range: offset={offset}, size={size}")
+
+    node = container_nodes[basename]
+    node_len = getattr(node, "Length", None)
+    if isinstance(node_len, int) and offset + size > node_len:
+        raise AdapterJobError(
+            "decode_error",
+            f"Texture2D m_StreamData range [{offset}, {offset + size}) exceeds node length {node_len}",
+        )
+
+
 def _validate_sprite_flags(sprite: Any) -> None:
-    """Reject sprite atlases and split-alpha sprites before texture dereference."""
+    """Reject sprite atlases, missing m_RD, and split-alpha sprites before texture dereference."""
     atlas_pptr = getattr(sprite, "m_SpriteAtlas", None)
     if _pptr_path_id(atlas_pptr) != 0 or _pptr_file_id(atlas_pptr) != 0:
         raise AdapterJobError("sprite_atlas", "Sprite references a non-null m_SpriteAtlas")
 
     rd = getattr(sprite, "m_RD", None)
     if rd is None:
-        return
+        raise AdapterJobError("sprite_atlas", "Sprite is missing m_RD render data")
 
     alpha_pptr = getattr(rd, "alphaTexture", None)
     if _pptr_path_id(alpha_pptr) != 0 or _pptr_file_id(alpha_pptr) != 0:
@@ -254,41 +350,54 @@ def _validate_sprite_flags(sprite: Any) -> None:
 
 
 def _validate_sprite_against_texture(sprite: Any, texture: Any) -> None:
-    """Reject sprite atlases, split-alpha sprites, and logical m_Rect sub-crops.
+    """Reject sprite atlases, split-alpha sprites, missing m_Rect, and logical m_Rect sub-crops.
 
     Note: Unity tight-mesh standalone sprites (m_SpriteAtlas == 0, exclusive 1:1
     Texture2D, full-canvas m_Rect == Texture2D dimensions) legitimately have a
     smaller m_RD.textureRect representing the non-transparent pixel bounding box.
-    We therefore validate m_Rect (the sprite canvas) rather than tight-mesh
-    m_RD.textureRect, and separately reject any Texture2D shared by >= 2 Sprites.
+    We therefore validate m_Rect (the sprite canvas) with <= 0.5px tolerance rather
+    than tight-mesh m_RD.textureRect, and separately reject any Texture2D shared
+    by >= 2 Sprites.
     """
     _validate_sprite_flags(sprite)
 
     rect = getattr(sprite, "m_Rect", None)
-    if rect is not None:
-        tex_w = float(getattr(texture, "m_Width", 0))
-        tex_h = float(getattr(texture, "m_Height", 0))
-        rx = float(getattr(rect, "x", 0.0))
-        ry = float(getattr(rect, "y", 0.0))
-        rw = float(getattr(rect, "width", 0.0))
-        rh = float(getattr(rect, "height", 0.0))
-        if (
-            abs(rx) > 1.0
-            or abs(ry) > 1.0
-            or abs(rw - tex_w) > 2.0
-            or abs(rh - tex_h) > 2.0
-        ):
-            raise AdapterJobError(
-                "sprite_atlas",
-                f"Sprite m_Rect ({rx}, {ry}, {rw}x{rh}) is sub-cropped relative to Texture2D ({tex_w}x{tex_h})",
-            )
+    if rect is None:
+        raise AdapterJobError("sprite_atlas", "Sprite is missing m_Rect")
+
+    tex_w = float(getattr(texture, "m_Width", 0))
+    tex_h = float(getattr(texture, "m_Height", 0))
+    rx = float(getattr(rect, "x", 0.0))
+    ry = float(getattr(rect, "y", 0.0))
+    rw = float(getattr(rect, "width", 0.0))
+    rh = float(getattr(rect, "height", 0.0))
+    if (
+        abs(rx) > M_RECT_TOLERANCE_PX
+        or abs(ry) > M_RECT_TOLERANCE_PX
+        or abs(rw - tex_w) > M_RECT_TOLERANCE_PX
+        or abs(rh - tex_h) > M_RECT_TOLERANCE_PX
+    ):
+        raise AdapterJobError(
+            "sprite_atlas",
+            f"Sprite m_Rect ({rx}, {ry}, {rw}x{rh}) is sub-cropped relative to Texture2D ({tex_w}x{tex_h})",
+        )
+
+
+def _owned_by_other_container(
+    key: ObjKey,
+    target_path: str,
+    key_to_containers: dict[ObjKey, set[str]],
+) -> bool:
+    owners = key_to_containers.get(key, set())
+    return bool(owners) and target_path not in owners
 
 
 def _resolve_texture_from_sprite(
+    sprite_scope: int,
     sprite: Any,
-    textures_by_id: dict[int, Any],
-    fallback_textures: list[tuple[int, Any]],
-) -> tuple[int, Any]:
+    textures_by_key: dict[ObjKey, Any],
+    fallback_textures: list[tuple[ObjKey, Any]],
+) -> tuple[ObjKey, Any]:
     _validate_sprite_flags(sprite)
     rd = getattr(sprite, "m_RD", None)
     tex_pptr = getattr(rd, "texture", None) if rd is not None else None
@@ -298,12 +407,14 @@ def _resolve_texture_from_sprite(
 
     tex_pid = _pptr_path_id(tex_pptr)
     if tex_pid != 0:
-        if tex_pid in textures_by_id:
-            return tex_pid, textures_by_id[tex_pid]
-        raise AdapterJobError("asset_not_found", f"Sprite texture path_id {tex_pid} not found in bundle")
+        tex_key = (sprite_scope, tex_pid)
+        if tex_key in textures_by_key:
+            return tex_key, textures_by_key[tex_key]
+        raise AdapterJobError("asset_not_found", f"Sprite texture path_id {tex_pid} not found in serialized file")
 
-    if len(fallback_textures) == 1:
-        return fallback_textures[0]
+    same_file_fallbacks = [(k, t) for k, t in fallback_textures if k[0] == sprite_scope]
+    if len(same_file_fallbacks) == 1:
+        return same_file_fallbacks[0]
     raise AdapterJobError("asset_not_found", "Sprite does not resolve to a unique Texture2D")
 
 
@@ -314,17 +425,19 @@ def select_target_assets(env: Any, asset_path: str) -> tuple[Any, Any | None]:
         sample = ", ".join(externals[:5])
         raise AdapterJobError("external_dependency", f"Bundle declares external dependencies: {sample}")
 
-    container_map: dict[str, list[int]] = {}
-    pid_to_containers: dict[int, set[str]] = {}
-    textures_by_id: dict[int, Any] = {}
-    sprites_by_id: dict[int, Any] = {}
+    container_map: dict[str, list[ObjKey]] = {}
+    key_to_containers: dict[ObjKey, set[str]] = {}
+    textures_by_key: dict[ObjKey, Any] = {}
+    sprites_by_key: dict[ObjKey, Any] = {}
 
     for obj in getattr(env, "objects", []):
         tname = _object_type_name(obj)
         if tname not in ("AssetBundle", "Texture2D", "Sprite"):
             continue
         parsed = obj.read()
+        scope = _object_file_scope(obj)
         pid = int(getattr(obj, "path_id", 0))
+        obj_key: ObjKey = (scope, pid)
         if tname == "AssetBundle":
             for raw_path, asset_info in _iter_container_entries(parsed):
                 norm_path = _normalize_asset_path(raw_path)
@@ -336,28 +449,30 @@ def select_target_assets(env: Any, asset_path: str) -> tuple[Any, Any | None]:
                     )
                 asset_pid = _pptr_path_id(asset_pptr)
                 if asset_pid != 0:
-                    container_map.setdefault(norm_path, []).append(asset_pid)
-                    pid_to_containers.setdefault(asset_pid, set()).add(norm_path)
+                    target_key: ObjKey = (scope, asset_pid)
+                    container_map.setdefault(norm_path, []).append(target_key)
+                    key_to_containers.setdefault(target_key, set()).add(norm_path)
         elif tname == "Texture2D":
-            textures_by_id[pid] = parsed
+            textures_by_key[obj_key] = parsed
         elif tname == "Sprite":
-            sprites_by_id[pid] = parsed
+            sprites_by_key[obj_key] = parsed
 
-    if not textures_by_id:
+    if not textures_by_key:
         raise AdapterJobError("asset_not_found", "Bundle contains no Texture2D objects")
 
     target_path = _normalize_asset_path(asset_path)
     target_stem = Path(target_path).stem.lower()
 
     selected_texture: Any | None = None
-    selected_tex_pid: int | None = None
+    selected_tex_key: ObjKey | None = None
     selected_sprite: Any | None = None
+    selected_sprite_key: ObjKey | None = None
 
     # 1. Exact container path match
-    matched_pids = container_map.get(target_path, [])
-    if matched_pids:
-        matched_sprites = [(pid, sprites_by_id[pid]) for pid in matched_pids if pid in sprites_by_id]
-        matched_textures = [(pid, textures_by_id[pid]) for pid in matched_pids if pid in textures_by_id]
+    matched_keys = container_map.get(target_path, [])
+    if matched_keys:
+        matched_sprites = [(k, sprites_by_key[k]) for k in matched_keys if k in sprites_by_key]
+        matched_textures = [(k, textures_by_key[k]) for k in matched_keys if k in textures_by_key]
 
         if len(matched_sprites) > 1:
             raise AdapterJobError(
@@ -365,25 +480,25 @@ def select_target_assets(env: Any, asset_path: str) -> tuple[Any, Any | None]:
                 f"Container path {asset_path!r} resolves to {len(matched_sprites)} sprites",
             )
         if len(matched_sprites) == 1:
-            selected_sprite = matched_sprites[0][1]
-            selected_tex_pid, selected_texture = _resolve_texture_from_sprite(
-                selected_sprite, textures_by_id, matched_textures
+            selected_sprite_key, selected_sprite = matched_sprites[0]
+            selected_tex_key, selected_texture = _resolve_texture_from_sprite(
+                selected_sprite_key[0], selected_sprite, textures_by_key, matched_textures
             )
         elif len(matched_textures) == 1:
-            selected_tex_pid, selected_texture = matched_textures[0]
+            selected_tex_key, selected_texture = matched_textures[0]
         elif len(matched_textures) > 1:
             raise AdapterJobError(
                 "asset_not_found",
                 f"Container path {asset_path!r} ambiguously matches {len(matched_textures)} textures",
             )
 
-    # 2. Exact Sprite.m_Name or Texture2D.m_Name stem match
+    # 2. Exact Sprite.m_Name or Texture2D.m_Name stem match (rejecting foreign-owned or ambiguous matches)
     if selected_texture is None:
         name_sprites = [
-            (pid, spr) for pid, spr in sprites_by_id.items() if _safe_name_lower(spr) == target_stem
+            (k, spr) for k, spr in sprites_by_key.items() if _safe_name_lower(spr) == target_stem
         ]
         name_textures = [
-            (pid, tex) for pid, tex in textures_by_id.items() if _safe_name_lower(tex) == target_stem
+            (k, tex) for k, tex in textures_by_key.items() if _safe_name_lower(tex) == target_stem
         ]
 
         if len(name_sprites) > 1:
@@ -392,12 +507,30 @@ def select_target_assets(env: Any, asset_path: str) -> tuple[Any, Any | None]:
                 f"Multiple Sprite objects match stem {target_stem!r}",
             )
         if len(name_sprites) == 1:
-            selected_sprite = name_sprites[0][1]
-            selected_tex_pid, selected_texture = _resolve_texture_from_sprite(
-                selected_sprite, textures_by_id, name_textures
+            cand_spr_key, cand_spr = name_sprites[0]
+            if _owned_by_other_container(cand_spr_key, target_path, key_to_containers):
+                raise AdapterJobError(
+                    "asset_not_found",
+                    f"Sprite {target_stem!r} is registered under a different container path",
+                )
+            cand_tex_key, cand_tex = _resolve_texture_from_sprite(
+                cand_spr_key[0], cand_spr, textures_by_key, name_textures
             )
+            if _owned_by_other_container(cand_tex_key, target_path, key_to_containers):
+                raise AdapterJobError(
+                    "asset_not_found",
+                    f"Texture2D for Sprite {target_stem!r} is registered under a different container path",
+                )
+            selected_sprite_key, selected_sprite = cand_spr_key, cand_spr
+            selected_tex_key, selected_texture = cand_tex_key, cand_tex
         elif len(name_textures) == 1:
-            selected_tex_pid, selected_texture = name_textures[0]
+            cand_tex_key, cand_tex = name_textures[0]
+            if _owned_by_other_container(cand_tex_key, target_path, key_to_containers):
+                raise AdapterJobError(
+                    "asset_not_found",
+                    f"Texture2D {target_stem!r} is registered under a different container path",
+                )
+            selected_tex_key, selected_texture = cand_tex_key, cand_tex
         elif len(name_textures) > 1:
             raise AdapterJobError(
                 "asset_not_found",
@@ -406,15 +539,14 @@ def select_target_assets(env: Any, asset_path: str) -> tuple[Any, Any | None]:
 
     # 3. Single-texture non-conflicting fallback ONLY when len(textures) == 1
     if selected_texture is None:
-        if len(textures_by_id) > 1:
+        if len(textures_by_key) > 1:
             raise AdapterJobError(
                 "asset_not_found",
-                f"No exact container or name match for {asset_path!r} among {len(textures_by_id)} textures",
+                f"No exact container or name match for {asset_path!r} among {len(textures_by_key)} textures",
             )
-        sole_pid, sole_tex = next(iter(textures_by_id.items()))
+        sole_key, sole_tex = next(iter(textures_by_key.items()))
         sole_name = _safe_name_lower(sole_tex)
-        tex_containers = pid_to_containers.get(sole_pid, set())
-        if tex_containers and target_path not in tex_containers:
+        if _owned_by_other_container(sole_key, target_path, key_to_containers):
             raise AdapterJobError(
                 "asset_not_found",
                 f"Sole Texture2D container path conflicts with {asset_path!r}",
@@ -424,14 +556,16 @@ def select_target_assets(env: Any, asset_path: str) -> tuple[Any, Any | None]:
                 "asset_not_found",
                 f"Sole Texture2D name {sole_name!r} conflicts with expected stem {target_stem!r}",
             )
-        selected_tex_pid, selected_texture = sole_pid, sole_tex
+        selected_tex_key, selected_texture = sole_key, sole_tex
 
     # Reject multi-sprite sheets sharing the same Texture2D, and attach the sole referencing sprite
-    if selected_tex_pid is not None:
+    if selected_tex_key is not None:
         ref_sprites = [
-            spr
-            for spr in sprites_by_id.values()
-            if _pptr_path_id(getattr(getattr(spr, "m_RD", None), "texture", None)) == selected_tex_pid
+            (spr_key, spr)
+            for spr_key, spr in sprites_by_key.items()
+            if spr_key[0] == selected_tex_key[0]
+            and _pptr_file_id(getattr(getattr(spr, "m_RD", None), "texture", None)) == 0
+            and _pptr_path_id(getattr(getattr(spr, "m_RD", None), "texture", None)) == selected_tex_key[1]
         ]
         if len(ref_sprites) > 1:
             raise AdapterJobError(
@@ -439,16 +573,38 @@ def select_target_assets(env: Any, asset_path: str) -> tuple[Any, Any | None]:
                 f"Texture2D is referenced by {len(ref_sprites)} sprites (multi-sprite sheet)",
             )
         if selected_sprite is None and len(ref_sprites) == 1:
-            selected_sprite = ref_sprites[0]
+            selected_sprite_key, selected_sprite = ref_sprites[0]
+            if _owned_by_other_container(selected_sprite_key, target_path, key_to_containers):
+                raise AdapterJobError(
+                    "asset_not_found",
+                    f"Referencing Sprite belongs to a different container path than {asset_path!r}",
+                )
 
     if selected_sprite is not None:
         _validate_sprite_against_texture(selected_sprite, selected_texture)
 
+    _validate_stream_data(env, selected_texture)
     return selected_texture, selected_sprite
 
 
 def _safe_job_dir_name(job_id: str) -> str:
-    return hashlib.sha256(job_id.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(job_id.encode("utf-8")).hexdigest()
+
+
+def _normalize_image_alpha(img: Image.Image) -> tuple[Image.Image, bool]:
+    """Strip metadata and normalize opaque RGBA to RGB, returning (image, has_alpha)."""
+    if img.mode == "RGB":
+        out = img.copy()
+        out.info.clear()
+        return out, False
+    rgba = img.convert("RGBA")
+    min_a, _max_a = rgba.getchannel("A").getextrema()
+    if min_a < 255:
+        rgba.info.clear()
+        return rgba, True
+    rgb = rgba.convert("RGB")
+    rgb.info.clear()
+    return rgb, False
 
 
 def _resize_for_max_edge(img: Image.Image, max_edge: int) -> Image.Image:
@@ -470,16 +626,12 @@ def encode_image_to_variants(
     job_id: str,
     out_dir: str | Path,
 ) -> tuple[dict[str, Any], bool]:
-    """Convert RGBA->RGB if opaque, encode 3 deterministic tiers, and write to out_dir."""
+    """Encode 3 deterministic tiers with per-variant RGBA->RGB opaque normalization."""
     w, h = raw_img.size
     if w <= 0 or h <= 0 or (w * h) > MAX_IMAGE_PIXELS:
         raise AdapterJobError("decode_error", f"Image dimensions exceed hard cap: {w}x{h}")
 
-    rgba = raw_img.convert("RGBA")
-    min_a, _max_a = rgba.getchannel("A").getextrema()
-    has_alpha = bool(min_a < 255)
-    work_img = rgba if has_alpha else rgba.convert("RGB")
-    work_img.info.clear()
+    work_img, source_has_alpha = _normalize_image_alpha(raw_img)
 
     base_dir = Path(out_dir).resolve()
     job_dir = base_dir / _safe_job_dir_name(job_id)
@@ -489,7 +641,8 @@ def encode_image_to_variants(
 
     variants: dict[str, Any] = {}
     for variant_name, max_edge in (("preview", PREVIEW_MAX_EDGE), ("large", LARGE_MAX_EDGE)):
-        resized = _resize_for_max_edge(work_img, max_edge)
+        resized_raw = _resize_for_max_edge(work_img, max_edge)
+        resized, variant_has_alpha = _normalize_image_alpha(resized_raw)
         buf = io.BytesIO()
         resized.save(
             buf,
@@ -508,12 +661,11 @@ def encode_image_to_variants(
             "height": resized.height,
             "bytes": len(data),
             "sha256": hashlib.sha256(data).hexdigest(),
-            "hasAlpha": has_alpha,
+            "hasAlpha": variant_has_alpha,
             "filePath": str(file_path),
         }
 
-    orig_img = work_img.copy()
-    orig_img.info.clear()
+    orig_img, orig_has_alpha = _normalize_image_alpha(work_img)
     png_buf = io.BytesIO()
     orig_img.save(png_buf, format="PNG", compress_level=6, optimize=False)
     png_data = png_buf.getvalue()
@@ -525,11 +677,11 @@ def encode_image_to_variants(
         "height": orig_img.height,
         "bytes": len(png_data),
         "sha256": hashlib.sha256(png_data).hexdigest(),
-        "hasAlpha": has_alpha,
+        "hasAlpha": orig_has_alpha,
         "filePath": str(orig_path),
     }
 
-    return variants, has_alpha
+    return variants, source_has_alpha
 
 
 def process_loaded_env(

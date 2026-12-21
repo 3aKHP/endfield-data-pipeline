@@ -8,6 +8,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   ARTWORK_FILES,
+  ARTWORK_MATCHED_INDEX_GROUPS,
   ARTWORK_REGION,
   ARTWORK_RULES,
   ARTWORK_SCHEMA,
@@ -21,6 +22,7 @@ import {
   parseArtworkIndex,
   parseArtworkManifest,
   partAssetName,
+  partBucketKey,
   selectedArtworkFingerprint,
   sha256Hex,
   sortArtworkReferences,
@@ -135,9 +137,10 @@ function buildGenerationPackage(params: {
         const poolKey = `${group}:${variant}:${member}`;
         const reused = params.reusePool?.members.get(poolKey);
         if (reused) {
-          reusedCounts.set(reused.partRecord.sha256, (reusedCounts.get(reused.partRecord.sha256) ?? 0) + 1);
-          if (!partRecordsBySha.has(reused.partRecord.sha256)) {
-            partRecordsBySha.set(reused.partRecord.sha256, {
+          const bKey = partBucketKey(reused.partRecord.group, reused.partRecord.variant, reused.partRecord.sha256);
+          reusedCounts.set(bKey, (reusedCounts.get(bKey) ?? 0) + 1);
+          if (!partRecordsBySha.has(bKey)) {
+            partRecordsBySha.set(bKey, {
               ...reused.partRecord,
               liveMembers: 0,
             });
@@ -154,8 +157,8 @@ function buildGenerationPackage(params: {
         }
       }
 
-      for (const [sha, liveCount] of reusedCounts) {
-        const rec = partRecordsBySha.get(sha)!;
+      for (const [bKey, liveCount] of reusedCounts) {
+        const rec = partRecordsBySha.get(bKey)!;
         rec.liveMembers += liveCount;
       }
 
@@ -172,7 +175,7 @@ function buildGenerationPackage(params: {
           members: built.entries.length,
           liveMembers: built.entries.length,
         };
-        partRecordsBySha.set(built.sha256, partRec);
+        partRecordsBySha.set(partBucketKey(group, variant, built.sha256), partRec);
         newParts.set(asset, built.bytes);
         allReferencedParts.set(asset, built.bytes);
         for (const entry of built.entries) {
@@ -270,7 +273,7 @@ function buildGenerationPackage(params: {
     baseline: params.baseline,
   });
 
-  const matchedIndexGroups = ["Table", "ExtendData", "BundleManifest", "Bundle", "InitBundle"];
+  const matchedIndexGroups = [...ARTWORK_MATCHED_INDEX_GROUPS];
   const pairingDigests: Record<string, string> = {};
   for (const g of matchedIndexGroups) pairingDigests[g] = params.indexDigests[g]!;
 
@@ -341,11 +344,13 @@ function buildGenerationPackage(params: {
 
 function makePoolFromPackage(pkg: GeneratedFixturePackage): PartReusePool {
   const members: PartReusePool["members"] = new Map();
-  const partsBySha = new Map(pkg.manifest.parts.map((p) => [p.sha256, p]));
+  const partsByBucket = new Map(
+    pkg.manifest.parts.map((p) => [partBucketKey(p.group, p.variant, p.sha256), p]),
+  );
   for (const art of pkg.index.artworks) {
     for (const variant of ARTWORK_VARIANTS) {
       const v = art.variants[variant];
-      const partRecord = partsBySha.get(v.partSha256)!;
+      const partRecord = partsByBucket.get(partBucketKey(art.group, variant, v.partSha256))!;
       const zipBytes = pkg.allReferencedParts.get(partRecord.asset)!;
       const key = `${art.group}:${variant}:${v.member}`;
       if (!members.has(key)) {

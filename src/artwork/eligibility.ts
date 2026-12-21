@@ -103,16 +103,16 @@ export function loadEligibilityConfig(
  * Independent 3-state (+ explicit placeholder exclusion) eligibility classifier:
  * - Explicitly excluded placeholder (e.g. `chr_9000_endmin`) -> `excluded_placeholder`
  * - In allowlist -> `released` (even if its bundle happens to be locked; the gate catches that!)
- * - Not in allowlist + bundle is embargo-encrypted (`bflags & 0x80`) -> `preload`
- * - Not in allowlist + unencrypted / unknown status -> `unknown` (halts automated publish)
+ * - Not in allowlist + ALL located assets are embargo-encrypted (`bflags & 0x80`) -> `preload`
+ * - Not in allowlist + any unencrypted asset / mixed lock state / no assets -> `unknown` (halts automated publish)
  */
 export function classifyCharacterEligibility(
   config: ArtworkEligibilityConfig,
   charId: string,
-  isLockedEncrypted: boolean,
+  allAssetsLockedEncrypted: boolean,
 ): CharacterEligibility {
   if (config.excludedCharacterIds.has(charId)) return "excluded_placeholder";
   if (config.releasedCharacters.has(charId)) return "released";
-  if (isLockedEncrypted) return "preload";
+  if (allAssetsLockedEncrypted) return "preload";
   return "unknown";
 }

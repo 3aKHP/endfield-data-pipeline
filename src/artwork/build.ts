@@ -8,7 +8,7 @@
  * the zero-tolerance regression gate.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -18,46 +18,29 @@ import { BUNDLE_PREFIX, GROUPS } from "../reading/groups.js";
 import { producerInfo } from "../reading/config.js";
 import { VfsDirectorySource } from "../reading/source.js";
 import { BuildReader } from "../reading/tables.js";
-import { runTexAdapterBatch, type TexAdapterJob, type TexAdapterOptions } from "./adapter.js";
+import { runTexAdapterBatch, type TexAdapterJob, type TexAdapterJobResult, type TexAdapterOptions } from "./adapter.js";
 import {
-  ARTWORK_FILES,
-  ARTWORK_INITIAL_GROUPS,
-  ARTWORK_VARIANTS,
-  parseArtworkIndex,
-  parseArtworkManifest,
-  selectedArtworkFingerprint,
-  sha256Hex,
-  sliceVerifiedMember,
-  verifyStoreZip,
-  type ArtworkIndex,
-  type ArtworkManifest,
-  type ArtworkPublishKind,
-  type ArtworkReadingPairing,
-  type ArtworkVariantName,
-  type ArtworkVersions,
+  ARTWORK_COVERAGE_MAX_BYTES, ARTWORK_FILES, ARTWORK_INDEX_GZIP_MAX_BYTES,
+  ARTWORK_INDEX_MAX_BYTES, ARTWORK_INITIAL_GROUPS, ARTWORK_MANIFEST_MAX_BYTES,
+  ARTWORK_MATCHED_INDEX_GROUPS, ARTWORK_PART_MAX_BYTES, ARTWORK_VARIANTS,
+  ArtworkContractError, artworkTag, parseArtworkCoverage, parseArtworkIndex,
+  parseArtworkManifest, partBucketKey, selectedArtworkFingerprint, sha256Hex,
+  sliceVerifiedMember, validateArtworkPackage, verifyStoreZip,
+  type ArtworkCoverage, type ArtworkPartRecord, type ArtworkPublishKind,
+  type ArtworkReadingPairing, type ArtworkVariantName, type ArtworkVersions,
 } from "./contract.js";
 import { DEFAULT_ELIGIBILITY_PATH, loadEligibilityConfig } from "./eligibility.js";
 import { evaluateArtworkGate, type ArtworkGateVerdict } from "./gate.js";
 import { loadArtworkAssetIndex } from "./locator.js";
 import {
-  packArtworkRelease,
-  writePackedArtworkRelease,
-  type BaselineReuseSource,
-  type EncodedVariantInput,
-  type PackArtworkItem,
-  type PackedArtworkRelease,
+  packArtworkRelease, writePackedArtworkRelease,
+  type BaselineReuseSource, type EncodedVariantInput, type PackArtworkItem, type PackedArtworkRelease,
 } from "./pack.js";
 import { buildArtworkPlan, type InternalPlanDiagnostic } from "./plan.js";
-import { createArtworkBundleUnpacker } from "./unityfs.js";
+import { ARTWORK_BUNDLE_LIMITS, createArtworkBundleUnpacker } from "./unityfs.js";
 
 /** VFS catalog groups shared with `efdp-reading/v1` (`provenance.indexes` keys). */
-export const ARTWORK_INDEX_GROUPS = [
-  GROUPS.tables,
-  GROUPS.pathHash,
-  GROUPS.bundleManifest,
-  GROUPS.mainBundles,
-  GROUPS.initialBundles,
-] as const;
+export const ARTWORK_INDEX_GROUPS = ARTWORK_MATCHED_INDEX_GROUPS;
 
 export interface BuildArtworkOptions {
   /** Installed client `StreamingAssets` root (contains `VFS/`). */
@@ -100,26 +83,60 @@ export interface BuildArtworkReport {
   lockedReleased: Array<{ id: string; bundleFile: string; bflags: number; keyId: number }>;
 }
 
-/** Load an existing local artwork release directory as a baseline reuse source. */
-export function loadLocalBaseline(baselineDir: string): BaselineReuseSource {
-  const manifestRaw = readFileSync(join(baselineDir, ARTWORK_FILES.manifest));
+export interface LoadedLocalBaseline extends BaselineReuseSource {
+  coverage: ArtworkCoverage;
+}
+
+export interface BuildArtworkResult {
+  packed: PackedArtworkRelease;
+  report: BuildArtworkReport;
+}
+
+function readBoundedFile(filePath: string, maxBytes: number, label: string): Buffer {
+  const st = statSync(filePath);
+  if (!st.isFile()) {
+    throw new ArtworkContractError(`${label} is not a regular file: ${filePath}`);
+  }
+  if (st.size > maxBytes) {
+    throw new ArtworkContractError(`${label} exceeds size cap (${st.size} > ${maxBytes})`);
+  }
+  const raw = readFileSync(filePath);
+  if (raw.length > maxBytes) {
+    throw new ArtworkContractError(`${label} exceeds size cap (${raw.length} > ${maxBytes})`);
+  }
+  return raw;
+}
+
+function assertDigest(raw: Uint8Array, bytes: number, sha256: string, label: string): void {
+  if (raw.length !== bytes || sha256Hex(raw) !== sha256) {
+    throw new ArtworkContractError(`baseline ${label} digest or size mismatch`);
+  }
+}
+
+/** Load and strictly validate an existing local artwork release directory as a baseline source. */
+export function loadLocalBaseline(baselineDir: string): LoadedLocalBaseline {
+  const manifestRaw = readBoundedFile(join(baselineDir, ARTWORK_FILES.manifest), ARTWORK_MANIFEST_MAX_BYTES, ARTWORK_FILES.manifest);
   const manifest = parseArtworkManifest(JSON.parse(manifestRaw.toString("utf8")));
-  const indexGzRaw = readFileSync(join(baselineDir, ARTWORK_FILES.indexGzip));
-  const index = parseArtworkIndex(JSON.parse(gunzipSync(indexGzRaw).toString("utf8")));
-  const tag = manifest.parts.find((p) => p.releaseTag.endsWith(`-r${manifest.revision}`))?.releaseTag
-    ?? `artwork-${manifest.versions.res.replace(/[^A-Za-z0-9._-]/g, "_")}-r${manifest.revision}`;
-  return {
-    tag,
-    manifestSha256: sha256Hex(manifestRaw),
-    manifest,
-    index,
-  };
+  const tag = artworkTag(manifest.versions.res, manifest.revision);
+
+  const indexGzRaw = readBoundedFile(join(baselineDir, ARTWORK_FILES.indexGzip), ARTWORK_INDEX_GZIP_MAX_BYTES, ARTWORK_FILES.indexGzip);
+  assertDigest(indexGzRaw, manifest.index.gzipBytes, manifest.index.gzipSha256, ARTWORK_FILES.indexGzip);
+  const indexRaw = gunzipSync(indexGzRaw, { maxOutputLength: ARTWORK_INDEX_MAX_BYTES });
+  assertDigest(indexRaw, manifest.index.bytes, manifest.index.sha256, ARTWORK_FILES.index);
+  const index = parseArtworkIndex(JSON.parse(indexRaw.toString("utf8")));
+
+  const coverageRaw = readBoundedFile(join(baselineDir, ARTWORK_FILES.coverage), ARTWORK_COVERAGE_MAX_BYTES, ARTWORK_FILES.coverage);
+  assertDigest(coverageRaw, manifest.coverage.bytes, manifest.coverage.sha256, ARTWORK_FILES.coverage);
+  const coverage = parseArtworkCoverage(JSON.parse(coverageRaw.toString("utf8")));
+
+  validateArtworkPackage(manifest, index, coverage);
+  return { tag, manifest, manifestSha256: sha256Hex(manifestRaw), index, coverage };
 }
 
 /** Build an artwork package offline from a local read-only `StreamingAssets` directory. */
 export async function buildArtworkPackage(
   options: BuildArtworkOptions,
-): Promise<{ packed: PackedArtworkRelease; report: BuildArtworkReport }> {
+): Promise<BuildArtworkResult> {
   const t0 = performance.now();
   const revision = options.revision ?? 1;
   const publishKind = options.publishKind ?? "new_version";
@@ -155,34 +172,41 @@ export async function buildArtworkPackage(
     string,
     { status: "ok"; unityfsPath: string; sourceAssetMd5: string } | { status: "locked_encrypted"; bflags: number; keyId: number }
   >();
-  const stageDir = mkdtempSync(join(tmpdir(), "efdp-artwork-stage-"));
-  const unityDir = join(stageDir, "unityfs");
-  const encodedDir = join(stageDir, "encoded");
-  mkdirSync(unityDir, { recursive: true });
-  mkdirSync(encodedDir, { recursive: true });
-
-  const ensureUnpacked = (bundlePath: string) => {
-    const cached = bundleCache.get(bundlePath);
-    if (cached) return cached;
-    const group = bundlePath.startsWith("main/") ? GROUPS.mainBundles : GROUPS.initialBundles;
-    const entry = source.entry(group, BUNDLE_PREFIX + bundlePath);
-    if (!entry) throw new Error(`bundle missing from VFS catalog: ${bundlePath}`);
-    const raw = source.read(group, entry.name);
-    const res = unpackBundle(raw);
-    if (res.status === "locked_encrypted") {
-      const rec = { status: "locked_encrypted" as const, bflags: res.bflags, keyId: res.keyId };
-      bundleCache.set(bundlePath, rec);
-      return rec;
-    }
-    const hash = createHash("sha256").update(bundlePath).digest("hex").slice(0, 16);
-    const unityfsPath = join(unityDir, `${hash}.unityfs`);
-    writeFileSync(unityfsPath, res.unityfs);
-    const rec = { status: "ok" as const, unityfsPath, sourceAssetMd5: entry.dataMd5 };
-    bundleCache.set(bundlePath, rec);
-    return rec;
-  };
+  let stageDir: string | null = null;
 
   try {
+    stageDir = mkdtempSync(join(tmpdir(), "efdp-artwork-stage-"));
+    const unityDir = join(stageDir, "unityfs");
+    const encodedDir = join(stageDir, "encoded");
+    mkdirSync(unityDir, { recursive: true });
+    mkdirSync(encodedDir, { recursive: true });
+
+    const ensureUnpacked = (bundlePath: string) => {
+      const cached = bundleCache.get(bundlePath);
+      if (cached) return cached;
+      const group = bundlePath.startsWith("main/") ? GROUPS.mainBundles : GROUPS.initialBundles;
+      const entry = source.entry(group, BUNDLE_PREFIX + bundlePath);
+      if (!entry) throw new Error(`bundle missing from VFS catalog: ${bundlePath}`);
+      if (entry.length > ARTWORK_BUNDLE_LIMITS.maxBundleBytes) {
+        throw new Error(
+          `bundle ${bundlePath} exceeds maxBundleBytes (${entry.length} > ${ARTWORK_BUNDLE_LIMITS.maxBundleBytes})`,
+        );
+      }
+      const raw = source.read(group, entry.name);
+      const res = unpackBundle(raw);
+      if (res.status === "locked_encrypted") {
+        const rec = { status: "locked_encrypted" as const, bflags: res.bflags, keyId: res.keyId };
+        bundleCache.set(bundlePath, rec);
+        return rec;
+      }
+      const hash = createHash("sha256").update(bundlePath).digest("hex");
+      const unityfsPath = join(unityDir, `${hash}.unityfs`);
+      writeFileSync(unityfsPath, res.unityfs);
+      const rec = { status: "ok" as const, unityfsPath, sourceAssetMd5: entry.dataMd5 };
+      bundleCache.set(bundlePath, rec);
+      return rec;
+    };
+
     const plan = buildArtworkPlan({
       characterTable,
       i18nCN,
@@ -218,6 +242,16 @@ export async function buildArtworkPackage(
     }
 
     const adapterOut = await runTexAdapterBatch(jobs, encodedDir, options.adapter);
+    if (!adapterOut.encoder) {
+      const sample = adapterOut.results
+        .filter((r): r is Extract<TexAdapterJobResult, { ok: false }> => !r.ok)
+        .slice(0, 3)
+        .map((r) => `${r.id}: ${r.errorCode} (${r.error})`)
+        .join("; ");
+      throw new Error(
+        `tex-adapter produced no valid encoder metadata (all ${jobs.length} job(s) failed): ${sample || "no chunk succeeded"}`,
+      );
+    }
     const decodeFailures: BuildArtworkReport["decodeFailures"] = [];
     const packItems: PackArtworkItem[] = [];
     let charDecoded = 0;
@@ -323,8 +357,23 @@ export async function buildArtworkPackage(
     }
     return { packed, report };
   } finally {
-    rmSync(stageDir, { recursive: true, force: true });
+    if (stageDir) rmSync(stageDir, { recursive: true, force: true });
   }
+}
+
+function readVerifiedPartZip(part: ArtworkPartRecord, searchDirs: ReadonlyArray<string>): Uint8Array {
+  for (const dir of searchDirs) {
+    const candidate = join(dir, part.asset);
+    if (!existsSync(candidate)) continue;
+    const raw = readBoundedFile(candidate, ARTWORK_PART_MAX_BYTES, part.asset);
+    if (raw.length !== part.bytes || sha256Hex(raw) !== part.sha256) {
+      throw new ArtworkContractError(`part ${candidate} size or SHA-256 mismatch during compaction`);
+    }
+    const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    verifyStoreZip(bytes, { verifyPayloads: false });
+    return bytes;
+  }
+  throw new ArtworkContractError(`historical part ${part.asset} not found in search dirs`);
 }
 
 /**
@@ -346,61 +395,61 @@ export function compactArtworkPackage(options: {
     );
   }
   const searchDirs = options.partSearchDirs ?? [options.baselineDir];
-  const partsBySha = new Map(baseline.manifest.parts.map((p) => [p.sha256, p]));
-  const zipCache = new Map<string, Uint8Array>();
+  const partsByBucket = new Map(
+    baseline.manifest.parts.map((p) => [partBucketKey(p.group, p.variant, p.sha256), p]),
+  );
 
-  const loadZip = (assetName: string, expectedSha: string): Uint8Array => {
-    const cached = zipCache.get(expectedSha);
-    if (cached) return cached;
-    for (const dir of searchDirs) {
-      const candidate = join(dir, assetName);
-      if (!existsSync(candidate)) continue;
-      const bytes = new Uint8Array(readFileSync(candidate));
-      if (sha256Hex(bytes) !== expectedSha) {
-        throw new Error(`part ${candidate} SHA-256 mismatch during compaction`);
+  // Load and slice at most one part ZIP at a time per (group, variant) bucket
+  const extractedByKey = new Map<string, Uint8Array>();
+  for (const group of baseline.manifest.groups) {
+    for (const variantName of ARTWORK_VARIANTS) {
+      const membersByPart = new Map<
+        string,
+        Map<string, { member: string; offset: number; bytes: number }>
+      >();
+      for (const art of baseline.index.artworks) {
+        if (art.group !== group) continue;
+        const v = art.variants[variantName];
+        const bucketKey = partBucketKey(group, variantName, v.partSha256);
+        let partMembers = membersByPart.get(bucketKey);
+        if (!partMembers) {
+          partMembers = new Map();
+          membersByPart.set(bucketKey, partMembers);
+        }
+        if (!partMembers.has(v.member)) {
+          partMembers.set(v.member, { member: v.member, offset: v.offset, bytes: v.bytes });
+        }
       }
-      verifyStoreZip(bytes, { verifyPayloads: false });
-      zipCache.set(expectedSha, bytes);
-      return bytes;
+      for (const [bucketKey, partMembers] of membersByPart) {
+        const part = partsByBucket.get(bucketKey);
+        if (!part) {
+          throw new ArtworkContractError(`missing baseline part record for ${bucketKey}`);
+        }
+        const zipBytes = readVerifiedPartZip(part, searchDirs);
+        for (const desc of partMembers.values()) {
+          extractedByKey.set(
+            `${group}:${variantName}:${desc.member}`,
+            sliceVerifiedMember(zipBytes, desc.member, desc.offset, desc.bytes),
+          );
+        }
+      }
     }
-    throw new Error(`historical part ${assetName} not found in search dirs`);
-  };
+  }
 
   const items: PackArtworkItem[] = baseline.index.artworks.map((art) => {
     const variants = {} as Record<ArtworkVariantName, EncodedVariantInput>;
     for (const variantName of ARTWORK_VARIANTS) {
       const v = art.variants[variantName];
-      const part = partsBySha.get(v.partSha256)!;
-      const zipBytes = loadZip(part.asset, part.sha256);
-      const data = sliceVerifiedMember(zipBytes, v.member, v.offset, v.bytes);
-      variants[variantName] = {
-        mime: v.mime,
-        width: v.width,
-        height: v.height,
-        bytes: v.bytes,
-        sha256: v.sha256,
-        hasAlpha: v.hasAlpha,
-        data,
-      };
+      const data = extractedByKey.get(`${art.group}:${variantName}:${v.member}`);
+      if (!data) {
+        throw new ArtworkContractError(`missing extracted payload for ${art.id} (${variantName})`);
+      }
+      variants[variantName] = { mime: v.mime, width: v.width, height: v.height, bytes: v.bytes, sha256: v.sha256, hasAlpha: v.hasAlpha, data };
     }
-    return {
-      id: art.id,
-      group: art.group,
-      kind: art.kind,
-      title: art.title,
-      subject: art.subject,
-      variantHint: art.variantHint,
-      sequence: art.sequence,
-      references: art.references,
-      source: art.source,
-      variants,
-    };
+    return { ...art, variants };
   });
 
-  const covRaw = JSON.parse(
-    readFileSync(join(options.baselineDir, ARTWORK_FILES.coverage), "utf8"),
-  ) as PackedArtworkRelease["coverage"];
-
+  const cov = baseline.coverage;
   const packed = packArtworkRelease({
     publishKind: "compaction",
     versions: baseline.manifest.versions,
@@ -415,23 +464,10 @@ export function compactArtworkPackage(options: {
     items,
     baseline,
     compact: true,
-    characterStats: {
-      expectedEligible: covRaw.groups.character.expectedEligible,
-      located: covRaw.groups.character.located,
-      decoded: covRaw.groups.character.decoded,
-    },
-    snsStats: {
-      expectedRefs: covRaw.groups.sns.expectedRefs,
-      boundRefs: covRaw.groups.sns.boundRefs,
-      unboundTextRefs: covRaw.groups.sns.unboundTextRefs,
-      orphanAssetsExcluded: covRaw.groups.sns.orphanAssetsExcluded,
-    },
-    readingStats: {
-      expectedTags: covRaw.groups.reading.expectedTags,
-      boundTags: covRaw.groups.reading.boundTags,
-      expandedCandidates: covRaw.groups.reading.expandedCandidates,
-    },
-    skippedSummary: covRaw.skippedSummary,
+    characterStats: cov.groups.character,
+    snsStats: cov.groups.sns,
+    readingStats: cov.groups.reading,
+    skippedSummary: cov.skippedSummary,
   });
 
   writePackedArtworkRelease(options.outDir, packed);

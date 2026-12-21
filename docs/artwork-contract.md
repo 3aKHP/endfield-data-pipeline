@@ -168,25 +168,25 @@ generation = SHA256(UTF-8(canonicalJson({
   "inputs": {
     "selected": "<64 位小写十六进制>",
     "indexes": {
-      "Table": "<SHA-256>",
-      "JsonData": "<SHA-256>",
-      "ExtendData": "<SHA-256>",
-      "BundleManifest": "<SHA-256>",
-      "Bundle": "<SHA-256>",
-      "InitBundle": "<SHA-256>"
+      "42A8FCA6": "<SHA-256>",
+      "775A31D1": "<SHA-256>",
+      "D6E622F7": "<SHA-256>",
+      "1CDDBF1F": "<SHA-256>",
+      "7064D8E2": "<SHA-256>",
+      "0CE8FA57": "<SHA-256>"
     }
   },
   "readingPairing": {
     "readingSchema": "efdp-reading/v1",
     "readingRules": 2,
     "readingSnapshot": "<对应文本快照的 snapshot 64hex，可选 null>",
-    "matchedIndexGroups": ["Table", "ExtendData", "BundleManifest", "Bundle", "InitBundle"],
+    "matchedIndexGroups": ["42A8FCA6", "D6E622F7", "1CDDBF1F", "7064D8E2", "0CE8FA57"],
     "indexDigests": {
-      "Table": "<SHA-256>",
-      "ExtendData": "<SHA-256>",
-      "BundleManifest": "<SHA-256>",
-      "Bundle": "<SHA-256>",
-      "InitBundle": "<SHA-256>"
+      "42A8FCA6": "<SHA-256>",
+      "D6E622F7": "<SHA-256>",
+      "1CDDBF1F": "<SHA-256>",
+      "7064D8E2": "<SHA-256>",
+      "0CE8FA57": "<SHA-256>"
     }
   },
   "eligibility": {
@@ -259,7 +259,7 @@ generation = SHA256(UTF-8(canonicalJson({
 
 ### 清单不变量
 
-1. `manifest.parts` 按完整 `sha256` 唯一索引，**列出本代际索引引用的全部有效分片**（含本 Release 新建与历史复用的不可变分片），不允许存在未被索引引用的多余分片，也不允许两个条目共享同一 `sha256`。
+1. `manifest.parts` 按 `(group, variant, sha256)` 联合键唯一索引，**列出本代际索引引用的全部有效分片**（含本 Release 新建与历史复用的不可变分片），不允许存在未被索引引用的多余分片，不允许同一 `(group, variant)` 桶内重复登记同一 `sha256`，也不允许同一 Release 内出现重复的 `asset` 文件名（若独立小图 `<=256px` 使 `preview` 与 `large` 产出逐字节相同的 ZIP，允许分别以各自桶的 `asset` 文件名登记，仍严禁跨分组或跨档位引用分片）。
 2. `releaseTag === 当前标签` 的分片即本次 Release 实际上传的 ZIP 集合；`releaseTag !== 当前标签` 的分片必须全部来自本发布仓中**已公开、非草稿、非预发布**的历史 `artwork-*` Release（在三阶段发布中的“预发布回读验证期”，仅允许本次候选的 `currentTag` 处于预发布状态，其引用的所有历史分片仍必须为正式 Release）。
 3. `parts[].members` 为物理 ZIP 文件实际包含的成员总数；`parts[].liveMembers` 为当前索引中引用该分片的唯一成员数，且必须满足 `1 <= liveMembers <= members`。
 4. `readingPairing.indexDigests` 必须等于 `inputs.indexes` 在 `matchedIndexGroups` 上的子集投影，供消费端与 `efdp-reading/v1` 的 `provenance.indexes` 独立比对。
@@ -382,7 +382,7 @@ generation = SHA256(UTF-8(canonicalJson({
 3. **禁用特性**：禁止任何 Extra Field（长度必须为 `0`）、文件注释、归档注释、加密、目录项、符号链接、Data Descriptor、多卷分片与 ZIP64 扩展。
 4. **排序与规模边界**：
    - 成员按 `member` 路径 UTF-16 码元升序严格去重排列；
-   - 单分片成员总数 `1 <= members <= 65535`（远在非 ZIP64 边界内）；
+   - 单分片成员总数 `1 <= members <= 65534`（严格低于 ZIP64 EOCD 哨兵值 `0xffff` = 65535）；
    - 单分片默认目标体积：`preview` **32 MiB**、`large` **64 MiB**、`original` **256 MiB**；单分片硬上限 **512 MiB**（若单张极端原图超过目标值允许单独成片，但不得超过 512 MiB）。
 5. **生产与消费校验规则**：
    - 生产端写盘后必须反读 Local File Header、Central Directory 与 EOCD，核验三者完全一致、成员区间严格无重叠、所有有效载荷字节 SHA-256 与 CRC-32 匹配，再写入 `offset`。

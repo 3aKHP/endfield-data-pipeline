@@ -2,7 +2,9 @@
 import {
   ARTWORK_VARIANTS,
   ArtworkContractError,
+  ZIP_LOCAL_HEADER_FIXED_BYTES,
   artworkTag,
+  partBucketKey,
   type ArtworkCoverage,
   type ArtworkIndex,
   type ArtworkManifest,
@@ -34,13 +36,14 @@ export function validateArtworkPackage(
   }
 
   const partMap = new Map<string, ArtworkPartRecord>();
+  const liveMembersByPart = new Map<
+    string,
+    Map<string, { offset: number; bytes: number; sha256: string; member: string }>
+  >();
   for (const part of manifest.parts) {
-    partMap.set(part.sha256, part);
-  }
-
-  const liveMembersByPart = new Map<string, Map<string, { offset: number; bytes: number; sha256: string }>>();
-  for (const part of manifest.parts) {
-    liveMembersByPart.set(part.sha256, new Map());
+    const key = partBucketKey(part.group, part.variant, part.sha256);
+    partMap.set(key, part);
+    liveMembersByPart.set(key, new Map());
   }
 
   const declaredGroups = new Set(manifest.groups);
@@ -69,15 +72,11 @@ export function validateArtworkPackage(
       const v = art.variants[variantName];
       uniqueObjects[variantName].add(v.sha256);
 
-      const part = partMap.get(v.partSha256);
+      const bucketKey = partBucketKey(art.group, variantName, v.partSha256);
+      const part = partMap.get(bucketKey);
       if (!part) {
         throw new ArtworkContractError(
-          `artwork ${art.id} (${variantName}) references unknown partSha256 ${v.partSha256}`,
-        );
-      }
-      if (part.group !== art.group || part.variant !== variantName) {
-        throw new ArtworkContractError(
-          `artwork ${art.id} (${art.group}/${variantName}) points to part with ${part.group}/${part.variant} (cross-group sharing forbidden)`,
+          `artwork ${art.id} (${art.group}/${variantName}) references unknown or cross-bucket partSha256 ${v.partSha256}`,
         );
       }
       if (v.offset + v.bytes > part.bytes) {
@@ -86,16 +85,16 @@ export function validateArtworkPackage(
         );
       }
 
-      const partMembers = liveMembersByPart.get(part.sha256)!;
+      const partMembers = liveMembersByPart.get(bucketKey)!;
       const existing = partMembers.get(v.member);
       if (existing) {
         if (existing.offset !== v.offset || existing.bytes !== v.bytes || existing.sha256 !== v.sha256) {
           throw new ArtworkContractError(
-            `conflicting variant descriptors for ${v.member} in part ${part.sha256}`,
+            `conflicting variant descriptors for ${v.member} in part ${part.asset}`,
           );
         }
       } else {
-        partMembers.set(v.member, { offset: v.offset, bytes: v.bytes, sha256: v.sha256 });
+        partMembers.set(v.member, { offset: v.offset, bytes: v.bytes, sha256: v.sha256, member: v.member });
       }
     }
   }
@@ -110,11 +109,25 @@ export function validateArtworkPackage(
   let newParts = 0;
   let reusedParts = 0;
   for (const part of manifest.parts) {
-    const liveCount = liveMembersByPart.get(part.sha256)!.size;
+    const bucketKey = partBucketKey(part.group, part.variant, part.sha256);
+    const liveMap = liveMembersByPart.get(bucketKey)!;
+    const liveCount = liveMap.size;
     if (liveCount !== part.liveMembers) {
       throw new ArtworkContractError(
-        `part ${part.sha256} liveMembers=${part.liveMembers} does not match index live count ${liveCount}`,
+        `part ${part.asset} liveMembers=${part.liveMembers} does not match index live count ${liveCount}`,
       );
+    }
+    const ranges = [...liveMap.values()].sort((a, b) => a.offset - b.offset);
+    for (let i = 1; i < ranges.length; i++) {
+      const prev = ranges[i - 1]!;
+      const cur = ranges[i]!;
+      const prevEnd = prev.offset + prev.bytes;
+      const curHeaderStart = cur.offset - ZIP_LOCAL_HEADER_FIXED_BYTES - cur.member.length;
+      if (curHeaderStart < prevEnd) {
+        throw new ArtworkContractError(
+          `overlapping live member slices in part ${part.asset}: ${prev.member} and ${cur.member}`,
+        );
+      }
     }
     if (part.releaseTag === currentTag) newParts++;
     else reusedParts++;

@@ -35,7 +35,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.3"
+          bun-version: "1.3.14"
 
       - name: Setup uv
         uses: astral-sh/setup-uv@v5
@@ -52,6 +52,8 @@ jobs:
           uv run --frozen python check_env.py
 
       - name: Typecheck and run zero-network artwork tests
+        env:
+          EFDP_RUN_TEX_ADAPTER_TESTS: "1"
         run: |
           bun run typecheck
           bun test tests/artwork/ tests/reading/formats.test.ts

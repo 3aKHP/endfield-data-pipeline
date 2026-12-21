@@ -4,7 +4,8 @@
  *
  * Security boundaries:
  * - Spawns Python with a strictly scrubbed minimal environment (`PATH`, `HOME`,
- *   `TMPDIR`, `LANG`, `LC_ALL` only) — never forwards secrets or tokens.
+ *   `TMPDIR`, `TEMP`, `TMP`, `LANG`, `LC_ALL`, `SYSTEMROOT` only) — never
+ *   forwards secrets or tokens.
  * - Enforces per-batch wall-clock timeout with `SIGKILL`.
  */
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -62,7 +63,16 @@ export interface TexAdapterOptions {
 const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_BATCH_SIZE = 32;
 const DEFAULT_CONCURRENCY = 4;
-const SCRUBBED_ENV_KEYS = ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"] as const;
+const SCRUBBED_ENV_KEYS = [
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "LC_ALL",
+  "SYSTEMROOT",
+] as const;
 
 const VALID_ERROR_CODES: ReadonlySet<string> = new Set<TexAdapterErrorCode>([
   "external_dependency",
@@ -77,29 +87,16 @@ const VALID_ERROR_CODES: ReadonlySet<string> = new Set<TexAdapterErrorCode>([
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const DEFAULT_SCRIPT_PATH = path.join(REPO_ROOT, "tools", "tex-adapter", "decode_and_encode.py");
 
-const FALLBACK_ENCODER_META: ArtworkEncoderMeta = {
-  adapter: "efdp-tex-adapter/1",
-  runtime: "unknown",
-  unitypy: "unknown",
-  texture2ddecoder: "unknown",
-  pillow: "unknown",
-  libwebp: "unknown",
-  colorSpace: "sRGB",
-  stripMetadata: true,
-  resample: "lanczos",
-  rounding: "round-half-to-even",
-  variants: {
-    preview: { maxEdge: 256, format: "webp", quality: 85, method: 4, alphaQuality: 100 },
-    large: { maxEdge: 1024, format: "webp", quality: 85, method: 4, alphaQuality: 100 },
-    original: { maxEdge: null, format: "png", compressLevel: 6, optimize: false },
-  },
-};
-
-export function resolveAdapterPython(override?: string): string {
+export function resolveAdapterPython(
+  override?: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
   if (override && override.trim().length > 0) return override.trim();
   const fromEnv = process.env.EFDP_TEX_ADAPTER_PYTHON;
   if (fromEnv && fromEnv.trim().length > 0) return fromEnv.trim();
-  return path.join(REPO_ROOT, "tools", "tex-adapter", ".venv", "bin", "python");
+  const rel =
+    platform === "win32" ? path.join("Scripts", "python.exe") : path.join("bin", "python");
+  return path.join(REPO_ROOT, "tools", "tex-adapter", ".venv", rel);
 }
 
 function resolveAdapterScript(override?: string): string {
@@ -314,7 +311,10 @@ async function executeChunk(
     return failChunk(chunk, "adapter_crash", "tex-adapter response missing results array");
   }
 
-  const encoder = isEncoderMeta(parsed.encoder) ? parsed.encoder : null;
+  if (!isEncoderMeta(parsed.encoder)) {
+    return failChunk(chunk, "adapter_crash", "tex-adapter response missing valid encoder metadata");
+  }
+  const encoder = parsed.encoder;
   const byId = new Map<string, TexAdapterJobResult[]>();
   for (const rawItem of parsed.results) {
     const item = parseJobResult(rawItem);
@@ -342,7 +342,7 @@ export async function runTexAdapterBatch(
   jobs: ReadonlyArray<TexAdapterJob>,
   outDir: string,
   options?: TexAdapterOptions,
-): Promise<{ encoder: ArtworkEncoderMeta; results: TexAdapterJobResult[] }> {
+): Promise<{ encoder: ArtworkEncoderMeta | null; results: TexAdapterJobResult[] }> {
   const pythonPath = resolveAdapterPython(options?.pythonPath);
   const scriptPath = resolveAdapterScript(options?.scriptPath);
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -398,8 +398,12 @@ export async function runTexAdapterBatch(
       }
     });
 
-    await Promise.all(workers);
-    return { encoder: capturedEncoder ?? FALLBACK_ENCODER_META, results: combined };
+    const settled = await Promise.allSettled(workers);
+    const rejected = settled.find((s): s is PromiseRejectedResult => s.status === "rejected");
+    if (rejected) {
+      throw rejected.reason;
+    }
+    return { encoder: capturedEncoder, results: combined };
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }

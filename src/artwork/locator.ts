@@ -30,6 +30,7 @@ export interface ArtworkAssetIndex {
 
 const MANIFEST_MAGIC = 0xff11ff11;
 const MANIFEST_HEADER_BYTES = 156;
+const MANIFEST_MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
 const BUNDLE_FILE_PATTERN = /^(main|initial)\/[a-f0-9]{24}\.ab$/i;
 
 function readWideString(b: Buffer, p: number): string {
@@ -56,7 +57,9 @@ export function buildArtworkAssetIndex(
   manifestBuf: Buffer,
   prefixes?: readonly string[],
 ): ArtworkAssetIndex {
-  const table = brotliDecompressSync(manifestBuf);
+  const table = brotliDecompressSync(manifestBuf, {
+    maxOutputLength: MANIFEST_MAX_UNCOMPRESSED_BYTES,
+  });
   if (pathsBuf.length < 8 || table.length < MANIFEST_HEADER_BYTES + 4) {
     throw new Error("unknown format");
   }

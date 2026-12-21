@@ -14,10 +14,12 @@ import {
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const ADAPTER_DIR = path.join(REPO_ROOT, "tools", "tex-adapter");
 const ADAPTER_PYTHON = resolveAdapterPython();
+const runAdapterTests = process.env.EFDP_RUN_TEX_ADAPTER_TESTS === "1";
 
 let tempRoot = "";
 
 beforeAll(async () => {
+  if (!runAdapterTests) return;
   tempRoot = await mkdtemp(path.join(os.tmpdir(), "efdp-adapter-test-"));
 });
 
@@ -50,11 +52,16 @@ async function runPythonSnippet(
 }
 
 describe("resolveAdapterPython", () => {
-  test("honors explicit override, env var, and default venv path", () => {
+  test("honors explicit override, env var, and platform-specific default venv path", () => {
     const prev = process.env.EFDP_TEX_ADAPTER_PYTHON;
     try {
       delete process.env.EFDP_TEX_ADAPTER_PYTHON;
-      expect(resolveAdapterPython()).toBe(path.join(ADAPTER_DIR, ".venv", "bin", "python"));
+      expect(resolveAdapterPython(undefined, "linux")).toBe(
+        path.join(ADAPTER_DIR, ".venv", "bin", "python"),
+      );
+      expect(resolveAdapterPython(undefined, "win32")).toBe(
+        path.join(ADAPTER_DIR, ".venv", "Scripts", "python.exe"),
+      );
       expect(resolveAdapterPython("/custom/bin/python")).toBe("/custom/bin/python");
       process.env.EFDP_TEX_ADAPTER_PYTHON = "/env/bin/python";
       expect(resolveAdapterPython()).toBe("/env/bin/python");
@@ -66,7 +73,7 @@ describe("resolveAdapterPython", () => {
   });
 });
 
-describe("probeTexAdapterEncoder", () => {
+describe.skipIf(!runAdapterTests)("probeTexAdapterEncoder", () => {
   test("verifies controlled versions and encoder metadata via real --info", async () => {
     const encoder = await probeTexAdapterEncoder();
     expect(encoder.adapter).toBe("efdp-tex-adapter/1");
@@ -86,31 +93,41 @@ describe("probeTexAdapterEncoder", () => {
   });
 });
 
-describe("decode_and_encode.py unit checks", () => {
-  test("scrubs env vars, blocks outbound sockets, and enforces MAX_IMAGE_PIXELS", async () => {
+describe.skipIf(!runAdapterTests)("decode_and_encode.py unit checks", () => {
+  test("scrubs env vars and blocks sockets pre-import, and enforces MAX_IMAGE_PIXELS", async () => {
     const res = await runPythonSnippet(
       `
 import json, os, socket
-from PIL import Image
 import decode_and_encode as mod
+from PIL import Image
 
-mod.harden_process()
+# Pre-import hardening must already be active BEFORE calling mod.harden_process()
 blocked = {}
-try:
-    socket.create_connection(("127.0.0.1", 80), timeout=1)
-    blocked["create_connection"] = "allowed"
-except RuntimeError as exc:
-    blocked["create_connection"] = str(exc)
+for label, fn in (
+    ("create_connection", lambda: socket.create_connection(("127.0.0.1", 80), timeout=1)),
+    ("getaddrinfo", lambda: socket.getaddrinfo("example.com", 80)),
+):
+    try:
+        fn()
+        blocked[label] = "allowed"
+    except RuntimeError as exc:
+        blocked[label] = str(exc)
 
 sock = socket.socket()
 try:
-    sock.connect(("127.0.0.1", 80))
-    blocked["socket_connect"] = "allowed"
-except RuntimeError as exc:
-    blocked["socket_connect"] = str(exc)
+    for label, fn in (
+        ("socket_connect", lambda: sock.connect(("127.0.0.1", 80))),
+        ("socket_sendto", lambda: sock.sendto(b"x", ("127.0.0.1", 80))),
+    ):
+        try:
+            fn()
+            blocked[label] = "allowed"
+        except RuntimeError as exc:
+            blocked[label] = str(exc)
 finally:
     sock.close()
 
+mod.harden_process()
 print(json.dumps({
     "has_secret": "GITHUB_TOKEN" in os.environ or "EFDP_VFS_KEY" in os.environ,
     "has_path": "PATH" in os.environ,
@@ -127,18 +144,19 @@ print(json.dumps({
       has_secret: boolean;
       has_path: boolean;
       extra_keys: string[];
-      blocked: { create_connection: string; socket_connect: string };
+      blocked: Record<string, string>;
       max_pixels: number;
     };
     expect(out.has_secret).toBe(false);
     expect(out.has_path).toBe(true);
     expect(out.extra_keys).toEqual([]);
-    expect(out.blocked.create_connection).toBe("network disabled in tex-adapter");
-    expect(out.blocked.socket_connect).toBe("network disabled in tex-adapter");
+    for (const key of ["create_connection", "getaddrinfo", "socket_connect", "socket_sendto"]) {
+      expect(out.blocked[key]).toBe("network disabled in tex-adapter");
+    }
     expect(out.max_pixels).toBe(67_108_864);
   });
 
-  test("enforces strict multi-texture selection and rejects externals, sprite_atlas, split_alpha", async () => {
+  test("enforces scoped lookup, strict container ownership, m_StreamData, tight m_Rect, and split_alpha", async () => {
     const outDir = path.join(tempRoot, "py-selection");
     const res = await runPythonSnippet(`
 import json
@@ -147,17 +165,22 @@ from PIL import Image
 import decode_and_encode as mod
 
 pptr = lambda pid=0, fid=0: SimpleNamespace(path_id=pid, m_PathID=pid, file_id=fid, m_FileID=fid)
-reader = lambda t, pid, data: SimpleNamespace(type=SimpleNamespace(name=t), path_id=pid, read=lambda: data)
-make_tex = lambda n, c, w=64, h=64, fmt=25: SimpleNamespace(
-    m_Name=n, m_Width=w, m_Height=h, m_TextureFormat=fmt, image=Image.new("RGBA", (w, h), c)
+reader = lambda t, pid, data, af=None: SimpleNamespace(
+    type=SimpleNamespace(name=t), path_id=pid, assets_file=af, read=lambda: data
+)
+make_tex = lambda n, c, w=64, h=64, fmt=25, sd=None: SimpleNamespace(
+    m_Name=n, m_Width=w, m_Height=h, m_TextureFormat=fmt, m_StreamData=sd,
+    image=Image.new("RGBA", (w, h), c)
 )
 make_sprite = lambda n, tpid, r=(0, 0, 64, 64), tr=None, apid=0, alpid=0: SimpleNamespace(
     m_Name=n, m_SpriteAtlas=pptr(apid),
-    m_Rect=SimpleNamespace(x=r[0], y=r[1], width=r[2], height=r[3]),
-    m_RD=SimpleNamespace(texture=pptr(tpid), alphaTexture=pptr(alpid),
+    m_Rect=None if r is None else SimpleNamespace(x=r[0], y=r[1], width=r[2], height=r[3]),
+    m_RD=None if tpid is None else SimpleNamespace(
+        texture=pptr(tpid), alphaTexture=pptr(alpid),
         textureRect=SimpleNamespace(
             x=(tr or r)[0], y=(tr or r)[1], width=(tr or r)[2], height=(tr or r)[3]
-        ))
+        )
+    )
 )
 
 out_dir = ${JSON.stringify(outDir)}
@@ -171,40 +194,49 @@ multi_env = SimpleNamespace(
     files={"cab": SimpleNamespace(externals=[])},
     objects=[reader("AssetBundle", 1, bundle_obj), reader("Texture2D", 10, tex_a), reader("Texture2D", 20, tex_b)],
 )
+# Multi-CAB colliding path_id=10 across two serialized files (S3)
+cab1, cab2 = SimpleNamespace(name="CAB-1", externals=[]), SimpleNamespace(name="CAB-2", externals=[])
+cab_env = SimpleNamespace(
+    files={"bundle.unityfs": SimpleNamespace(files={"CAB-1": cab1, "CAB-2": cab2})},
+    objects=[
+        reader("AssetBundle", 1, SimpleNamespace(m_Container=[("Assets/Art/Char_A.png", SimpleNamespace(asset=pptr(10)))]), cab1),
+        reader("Texture2D", 10, tex_a, cab1),
+        reader("AssetBundle", 1, SimpleNamespace(m_Container=[("Assets/Art/Char_B.png", SimpleNamespace(asset=pptr(10)))]), cab2),
+        reader("Texture2D", 10, tex_b, cab2),
+    ],
+)
 ext_env = SimpleNamespace(
     files={"b": SimpleNamespace(files={"cab": SimpleNamespace(externals=[SimpleNamespace(path="archive:/CAB-ext/CAB-ext")])})},
     objects=[reader("Texture2D", 10, tex_a)],
 )
-atlas_env = SimpleNamespace(
-    files={"cab": SimpleNamespace(externals=[])},
-    objects=[reader("Texture2D", 10, tex_a), reader("Sprite", 11, make_sprite("char_a", 10, apid=999))],
+sd_ext = make_tex("char_a", (255, 0, 0, 255), sd=SimpleNamespace(path="archive:/CAB-miss/CAB-miss.resS", offset=0, size=16))
+sd_ok = make_tex("char_a", (255, 0, 0, 255), sd=SimpleNamespace(path="archive:/CAB-1/CAB-1.resS", offset=0, size=16))
+sd_ext_env = SimpleNamespace(files={"b": SimpleNamespace(files={"CAB-1": cab1})}, objects=[reader("Texture2D", 10, sd_ext, cab1)])
+sd_ok_env = SimpleNamespace(
+    files={"b": SimpleNamespace(files={"CAB-1": cab1, "CAB-1.resS": SimpleNamespace(Length=64)})},
+    objects=[reader("Texture2D", 10, sd_ok, cab1)],
 )
-crop_env = SimpleNamespace(
-    files={"cab": SimpleNamespace(externals=[])},
-    objects=[reader("Texture2D", 10, tex_a), reader("Sprite", 11, make_sprite("char_a", 10, r=(0, 0, 32, 64)))],
-)
-tight_mesh_env = SimpleNamespace(
-    files={"cab": SimpleNamespace(externals=[])},
-    objects=[reader("Texture2D", 10, tex_b), reader("Sprite", 11, make_sprite("char_b", 10, r=(0, 0, 64, 64), tr=(8, 6, 48, 52)))],
-)
-shared_sheet_env = SimpleNamespace(
-    files={"cab": SimpleNamespace(externals=[])},
-    objects=[
-        reader("Texture2D", 10, tex_a),
-        reader("Sprite", 11, make_sprite("char_a", 10)),
-        reader("Sprite", 12, make_sprite("char_a_2", 10)),
-    ],
-)
-split_env = SimpleNamespace(
-    files={"cab": SimpleNamespace(externals=[])},
-    objects=[reader("Texture2D", 10, tex_a), reader("Sprite", 11, make_sprite("char_a", 10, alpid=55))],
-)
+atlas_env = SimpleNamespace(files={"cab": SimpleNamespace(externals=[])}, objects=[reader("Texture2D", 10, tex_a), reader("Sprite", 11, make_sprite("char_a", 10, apid=999))])
+crop_62_env = SimpleNamespace(files={"cab": SimpleNamespace(externals=[])}, objects=[reader("Texture2D", 10, tex_a), reader("Sprite", 11, make_sprite("char_a", 10, r=(0, 0, 62, 62)))])
+no_rd_env = SimpleNamespace(files={"cab": SimpleNamespace(externals=[])}, objects=[reader("Texture2D", 10, tex_a), reader("Sprite", 11, make_sprite("char_a", None))])
+no_rect_env = SimpleNamespace(files={"cab": SimpleNamespace(externals=[])}, objects=[reader("Texture2D", 10, tex_a), reader("Sprite", 11, make_sprite("char_a", 10, r=None, tr=(0, 0, 64, 64)))])
+tight_mesh_env = SimpleNamespace(files={"cab": SimpleNamespace(externals=[])}, objects=[reader("Texture2D", 10, tex_b), reader("Sprite", 11, make_sprite("char_b", 10, r=(0, 0, 64, 64), tr=(8, 6, 48, 52)))])
+shared_sheet_env = SimpleNamespace(files={"cab": SimpleNamespace(externals=[])}, objects=[reader("Texture2D", 10, tex_a), reader("Sprite", 11, make_sprite("char_a", 10)), reader("Sprite", 12, make_sprite("char_a_2", 10))])
+split_env = SimpleNamespace(files={"cab": SimpleNamespace(externals=[])}, objects=[reader("Texture2D", 10, tex_a), reader("Sprite", 11, make_sprite("char_a", 10, alpid=55))])
+
 print(json.dumps({
     "pick_b": mod.process_loaded_env(multi_env, "job:multi-hit", "Assets/Art/char_b.png", out_dir),
     "pick_miss": mod.process_loaded_env(multi_env, "job:multi-miss", "Assets/Art/char_c.png", out_dir),
+    "foreign_owner": mod.process_loaded_env(multi_env, "job:foreign", "Assets/Other/char_a.png", out_dir),
+    "cab_a": mod.process_loaded_env(cab_env, "job:cab-a", "Assets/Art/Char_A.png", out_dir),
+    "cab_b": mod.process_loaded_env(cab_env, "job:cab-b", "Assets/Art/Char_B.png", out_dir),
     "ext_res": mod.process_loaded_env(ext_env, "job:ext", "Assets/Art/char_a.png", out_dir),
+    "sd_ext": mod.process_loaded_env(sd_ext_env, "job:sd-ext", "Assets/Art/char_a.png", out_dir),
+    "sd_ok": mod.process_loaded_env(sd_ok_env, "job:sd-ok", "Assets/Art/char_a.png", out_dir),
     "atlas_res": mod.process_loaded_env(atlas_env, "job:atlas", "Assets/Art/char_a.png", out_dir),
-    "crop_res": mod.process_loaded_env(crop_env, "job:crop", "Assets/Art/char_a.png", out_dir),
+    "crop_62": mod.process_loaded_env(crop_62_env, "job:crop62", "Assets/Art/char_a.png", out_dir),
+    "no_rd": mod.process_loaded_env(no_rd_env, "job:nord", "Assets/Art/char_a.png", out_dir),
+    "no_rect": mod.process_loaded_env(no_rect_env, "job:norect", "Assets/Art/char_a.png", out_dir),
     "tight_res": mod.process_loaded_env(tight_mesh_env, "job:tight", "Assets/Art/char_b.png", out_dir),
     "sheet_res": mod.process_loaded_env(shared_sheet_env, "job:sheet", "Assets/Art/char_a.png", out_dir),
     "split_res": mod.process_loaded_env(split_env, "job:split", "Assets/Art/char_a.png", out_dir),
@@ -220,19 +252,28 @@ print(json.dumps({
     expect(out.pick_b?.source?.hasAlpha).toBe(true);
     expect(out.pick_b?.source?.textureFormat).toBe("BC7");
     expect(out.pick_miss?.errorCode).toBe("asset_not_found");
+    expect(out.foreign_owner?.errorCode).toBe("asset_not_found");
+    expect(out.cab_a?.ok).toBe(true);
+    expect(out.cab_a?.source?.hasAlpha).toBe(false);
+    expect(out.cab_b?.ok).toBe(true);
+    expect(out.cab_b?.source?.hasAlpha).toBe(true);
     expect(out.ext_res?.errorCode).toBe("external_dependency");
+    expect(out.sd_ext?.errorCode).toBe("external_dependency");
+    expect(out.sd_ok?.ok).toBe(true);
     expect(out.atlas_res?.errorCode).toBe("sprite_atlas");
-    expect(out.crop_res?.errorCode).toBe("sprite_atlas");
+    expect(out.crop_62?.errorCode).toBe("sprite_atlas");
+    expect(out.no_rd?.errorCode).toBe("sprite_atlas");
+    expect(out.no_rect?.errorCode).toBe("sprite_atlas");
     expect(out.tight_res?.ok).toBe(true);
     expect(out.sheet_res?.errorCode).toBe("sprite_atlas");
     expect(out.split_res?.errorCode).toBe("split_alpha");
   });
 
-  test("converts opaque RGBA to RGB, preserves alpha, resizes 3 tiers deterministically, and avoids traversal", async () => {
+  test("encodes 3 tiers deterministically with 64-hex dirs and per-variant hasAlpha", async () => {
     const outDir1 = path.join(tempRoot, "encode-run1");
     const outDir2 = path.join(tempRoot, "encode-run2");
     const trickyId = "art:character:portrait:../../escape:char_001";
-    const expectedDir = createHash("sha256").update(trickyId).digest("hex").slice(0, 16);
+    const expectedDir = createHash("sha256").update(trickyId).digest("hex");
 
     const res = await runPythonSnippet(`
 import json
@@ -243,15 +284,16 @@ import decode_and_encode as mod
 opaque = Image.new("RGBA", (2048, 1024), (120, 80, 40, 255))
 v1, a1 = mod.encode_image_to_variants(opaque, ${JSON.stringify(trickyId)}, ${JSON.stringify(outDir1)})
 v2, a2 = mod.encode_image_to_variants(opaque, ${JSON.stringify(trickyId)}, ${JSON.stringify(outDir2)})
-trans = Image.new("RGBA", (200, 100), (10, 20, 30, 255))
-trans.putpixel((0, 0), (10, 20, 30, 120))
-vt, at = mod.encode_image_to_variants(trans, "art:sns:small", ${JSON.stringify(outDir1)})
+# 2048x2048 with one pixel alpha=254: original retains alpha, 256px preview averages to fully opaque RGB
+near_opaque = Image.new("RGBA", (2048, 2048), (10, 20, 30, 255))
+near_opaque.putpixel((0, 0), (10, 20, 30, 254))
+vn, an = mod.encode_image_to_variants(near_opaque, "art:sns:near_opaque", ${JSON.stringify(outDir1)})
 
 print(json.dumps({
     "v1": v1, "v2": v2, "a1": a1, "a2": a2,
     "orig_opaque_mode": Image.open(v1["original"]["filePath"]).mode,
-    "vt": vt, "at": at,
-    "orig_trans_mode": Image.open(vt["original"]["filePath"]).mode,
+    "vn": vn, "an": an,
+    "orig_near_mode": Image.open(vn["original"]["filePath"]).mode,
     "parent_name": Path(v1["original"]["filePath"]).parent.name,
     "resolved_parent": str(Path(v1["original"]["filePath"]).parent.parent),
 }))
@@ -264,9 +306,9 @@ print(json.dumps({
       a1: boolean;
       a2: boolean;
       orig_opaque_mode: string;
-      vt: Record<"preview" | "large" | "original", { width: number; height: number; hasAlpha: boolean }>;
-      at: boolean;
-      orig_trans_mode: string;
+      vn: Record<"preview" | "large" | "original", { width: number; height: number; hasAlpha: boolean }>;
+      an: boolean;
+      orig_near_mode: string;
       parent_name: string;
       resolved_parent: string;
     };
@@ -282,18 +324,17 @@ print(json.dumps({
     expect(out.v1.large.sha256).toBe(out.v2.large.sha256);
     expect(out.v1.original.sha256).toBe(out.v2.original.sha256);
     expect(out.parent_name).toBe(expectedDir);
+    expect(out.parent_name).toHaveLength(64);
     expect(out.resolved_parent).toBe(path.resolve(outDir1));
 
-    expect(out.at).toBe(true);
-    expect(out.orig_trans_mode).toBe("RGBA");
-    expect([out.vt.preview.width, out.vt.preview.height]).toEqual([200, 100]);
-    expect([out.vt.large.width, out.vt.large.height]).toEqual([200, 100]);
-    expect([out.vt.original.width, out.vt.original.height]).toEqual([200, 100]);
-    expect(out.vt.preview.hasAlpha).toBe(true);
+    expect(out.an).toBe(true);
+    expect(out.orig_near_mode).toBe("RGBA");
+    expect(out.vn.original.hasAlpha).toBe(true);
+    expect(out.vn.preview.hasAlpha).toBe(false);
   });
 });
 
-describe("runTexAdapterBatch security, chunking, and timeouts", () => {
+describe.skipIf(!runAdapterTests)("runTexAdapterBatch security, chunking, and timeouts", () => {
   test("never forwards secret env vars and preserves job order across parallel chunks", async () => {
     const fakeScript = path.join(tempRoot, "fake_env_check.py");
     await writeFile(
@@ -351,7 +392,7 @@ print(json.dumps({"encoder": encoder, "results": results}))
         batchSize: 2,
         concurrency: 2,
       });
-      expect(out.encoder.unitypy).toBe("1.25.3");
+      expect(out.encoder?.unitypy).toBe("1.25.3");
       expect(out.results.map((r) => r.id)).toEqual(jobs.map((j) => j.id));
       expect(out.results.every((r) => r.ok)).toBe(true);
     } finally {
@@ -362,7 +403,7 @@ print(json.dumps({"encoder": encoder, "results": results}))
     }
   });
 
-  test("kills hung Python workers on timeoutMs and returns timeout errorCode", async () => {
+  test("kills hung Python workers on timeoutMs and returns null encoder + timeout errorCode", async () => {
     const sleepScript = path.join(tempRoot, "fake_sleep.py");
     await writeFile(sleepScript, "import time\ntime.sleep(30)\n", "utf8");
 
@@ -378,6 +419,7 @@ print(json.dumps({"encoder": encoder, "results": results}))
       concurrency: 1,
     });
     expect(Date.now() - startedAt).toBeLessThan(4000);
+    expect(out.encoder).toBeNull();
     expect(out.results).toHaveLength(2);
     for (let i = 0; i < jobs.length; i += 1) {
       const r = out.results[i];
@@ -390,7 +432,7 @@ print(json.dumps({"encoder": encoder, "results": results}))
     }
   });
 
-  test("maps non-zero Python exit to adapter_crash", async () => {
+  test("maps non-zero Python exit to adapter_crash with null encoder (no fake unknown metadata)", async () => {
     const crashScript = path.join(tempRoot, "fake_crash.py");
     await writeFile(crashScript, 'import sys\nsys.stderr.write("boom\\n")\nraise SystemExit(2)\n', "utf8");
 
@@ -399,6 +441,7 @@ print(json.dumps({"encoder": encoder, "results": results}))
       path.join(tempRoot, "batch-crash"),
       { scriptPath: crashScript, timeoutMs: 5000 },
     );
+    expect(out.encoder).toBeNull();
     const first = out.results[0];
     expect(first?.ok).toBe(false);
     if (first && !first.ok) {

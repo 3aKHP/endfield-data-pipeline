@@ -214,9 +214,47 @@ export function buildArtworkCoverage(input: ArtworkCoverageInputs): ArtworkCover
   };
 }
 
+/** Return immutable metadata mismatches forbidden on a pure compaction release. */
+export function compactionMetadataMismatches(
+  candidate: ArtworkManifest,
+  baseline: ArtworkManifest,
+): string[] {
+  const mismatches: string[] = [];
+  if (candidate.generation !== baseline.generation) {
+    mismatches.push(`generation ${candidate.generation} != baseline ${baseline.generation}`);
+  }
+  if (candidate.buildFingerprint !== baseline.buildFingerprint) {
+    mismatches.push(
+      `buildFingerprint ${candidate.buildFingerprint} != baseline ${baseline.buildFingerprint}`,
+    );
+  }
+  if (candidate.inputs.selected !== baseline.inputs.selected) {
+    mismatches.push("inputs.selected does not match baseline");
+  }
+  if (canonicalJson(candidate.inputs.indexes) !== canonicalJson(baseline.inputs.indexes)) {
+    mismatches.push("inputs.indexes does not match baseline");
+  }
+  if (canonicalJson(candidate.eligibility) !== canonicalJson(baseline.eligibility)) {
+    mismatches.push("eligibility does not match baseline");
+  }
+  if (canonicalJson(candidate.encoder) !== canonicalJson(baseline.encoder)) {
+    mismatches.push("encoder does not match baseline");
+  }
+  if (canonicalJson(candidate.readingPairing) !== canonicalJson(baseline.readingPairing)) {
+    mismatches.push("readingPairing does not match baseline");
+  }
+  if (canonicalJson(candidate.versions) !== canonicalJson(baseline.versions)) {
+    mismatches.push("versions does not match baseline");
+  }
+  if (canonicalJson(candidate.groups) !== canonicalJson(baseline.groups)) {
+    mismatches.push("groups does not match baseline");
+  }
+  return mismatches;
+}
+
 /**
  * Evaluate zero-tolerance production gate rules per contract §7.2–§7.3:
- * - Hard failures (exit 1): empty enabled group, decodeErrors > 0, or compaction generation mismatch.
+ * - Hard failures (exit 1): empty enabled group, decodeErrors > 0, or compaction metadata mismatch.
  * - Review-required halts (exit 2): lockedEncryptedReleased > 0, unknownEligibility > 0,
  *   or removedIds > 0 without explicit approval.
  */
@@ -255,10 +293,10 @@ export function evaluateArtworkGate(
   if (manifest.publishKind === "compaction") {
     if (!options.baseline) {
       hardFailures.push("compaction release requires an existing baseline");
-    } else if (manifest.generation !== options.baseline.manifest.generation) {
-      hardFailures.push(
-        `compaction generation ${manifest.generation} != baseline ${options.baseline.manifest.generation}`,
-      );
+    } else {
+      for (const mismatch of compactionMetadataMismatches(manifest, options.baseline.manifest)) {
+        hardFailures.push(`compaction ${mismatch}`);
+      }
     }
   }
 
@@ -274,16 +312,17 @@ export function evaluateArtworkGate(
     );
   }
 
-  if (coverage.diff.removedIds > 0) {
-    const removed = options.removedIds ?? [];
+  const removedList = options.removedIds ?? [];
+  const effectiveRemovedCount = Math.max(coverage.diff.removedIds, removedList.length);
+  if (effectiveRemovedCount > 0) {
     const approved = options.approvedRemovedIds ?? new Set<string>();
     const unapproved =
-      removed.length > 0
-        ? removed.filter((id) => !approved.has(id))
+      removedList.length > 0
+        ? removedList.filter((id) => !approved.has(id))
         : [`${coverage.diff.removedIds} removed artwork ID(s)`];
     if (unapproved.length > 0) {
       reviewRequired.push(
-        `removedIds=${coverage.diff.removedIds} requires human approval (${unapproved.slice(0, 5).join(", ")})`,
+        `removedIds=${effectiveRemovedCount} requires human approval (${unapproved.slice(0, 5).join(", ")})`,
       );
     }
   }

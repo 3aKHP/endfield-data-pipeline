@@ -28,6 +28,7 @@ import {
   parseArtworkIndex,
   parseArtworkManifest,
   partAssetName,
+  partBucketKey,
   sha256Hex,
   sortArtworkReferences,
   validateArtworkPackage,
@@ -150,14 +151,21 @@ interface ReuseEntry {
   bytes: number;
 }
 
-function buildReuseLookup(baseline: BaselineReuseSource): Map<string, ReuseEntry> {
-  const partsBySha = new Map(baseline.manifest.parts.map((p) => [p.sha256, p]));
+function buildReuseLookup(
+  baseline: BaselineReuseSource,
+  currentTag: string,
+): Map<string, ReuseEntry> {
+  const partsByBucket = new Map(
+    baseline.manifest.parts.map((p) => [partBucketKey(p.group, p.variant, p.sha256), p]),
+  );
   const lookup = new Map<string, ReuseEntry>();
   for (const art of baseline.index.artworks) {
     for (const variant of ARTWORK_VARIANTS) {
       const v = art.variants[variant];
-      const part = partsBySha.get(v.partSha256);
+      const part = partsByBucket.get(partBucketKey(art.group, variant, v.partSha256));
       if (!part) continue;
+      // Never reuse parts tagged with the current release; repacking avoids 0-ZIP inconsistent releases.
+      if (part.releaseTag === currentTag) continue;
       const key = `${art.group}:${variant}:${v.member}`;
       if (!lookup.has(key)) {
         lookup.set(key, { part, offset: v.offset, bytes: v.bytes });
@@ -191,10 +199,12 @@ export function packArtworkRelease(options: PackArtworkOptions): PackedArtworkRe
   }
   const tag = artworkTag(options.versions.res, options.revision);
   const reuseLookup =
-    !compact && options.baseline ? buildReuseLookup(options.baseline) : new Map<string, ReuseEntry>();
+    !compact && options.baseline
+      ? buildReuseLookup(options.baseline, tag)
+      : new Map<string, ReuseEntry>();
 
   const sortedItems = [...options.items].sort((a, b) => compareCodeUnits(a.id, b.id));
-  const partRecordsBySha = new Map<string, ArtworkPartRecord>();
+  const partRecordsByBucket = new Map<string, ArtworkPartRecord>();
   const newParts = new Map<string, Uint8Array>();
   const usedTagAssets = new Set<string>();
   const memberLocations = new Map<
@@ -221,9 +231,10 @@ export function packArtworkRelease(options: PackArtworkOptions): PackedArtworkRe
         const poolKey = `${group}:${variant}:${member}`;
         const reused = reuseLookup.get(poolKey);
         if (reused && reused.bytes === blob.bytes) {
-          reusedCounts.set(reused.part.sha256, (reusedCounts.get(reused.part.sha256) ?? 0) + 1);
-          if (!partRecordsBySha.has(reused.part.sha256)) {
-            partRecordsBySha.set(reused.part.sha256, {
+          const reusedBucketKey = partBucketKey(group, variant, reused.part.sha256);
+          reusedCounts.set(reusedBucketKey, (reusedCounts.get(reusedBucketKey) ?? 0) + 1);
+          if (!partRecordsByBucket.has(reusedBucketKey)) {
+            partRecordsByBucket.set(reusedBucketKey, {
               ...reused.part,
               liveMembers: 0,
             });
@@ -239,8 +250,8 @@ export function packArtworkRelease(options: PackArtworkOptions): PackedArtworkRe
         }
       }
 
-      for (const [sha, count] of reusedCounts) {
-        partRecordsBySha.get(sha)!.liveMembers += count;
+      for (const [bucketKey, count] of reusedCounts) {
+        partRecordsByBucket.get(bucketKey)!.liveMembers += count;
       }
 
       if (toPack.length === 0) continue;
@@ -276,14 +287,15 @@ export function packArtworkRelease(options: PackArtworkOptions): PackedArtworkRe
         const built = buildStoreZip(
           chunk.map((c) => ({ member: c.member, data: readBlobBytes(c.blob) })),
         );
-        if (partRecordsBySha.has(built.sha256)) {
+        const bucketKey = partBucketKey(group, variant, built.sha256);
+        if (partRecordsByBucket.has(bucketKey)) {
           throw new ArtworkContractError(
-            `duplicate part SHA-256 ${built.sha256} across distinct (group, variant) buckets`,
+            `duplicate part SHA-256 ${built.sha256} within bucket (${group}, ${variant})`,
           );
         }
         const asset = uniquePartAssetName(group, variant, built.sha256, usedTagAssets);
         usedTagAssets.add(asset);
-        partRecordsBySha.set(built.sha256, {
+        partRecordsByBucket.set(bucketKey, {
           sha256: built.sha256,
           releaseTag: tag,
           asset,
@@ -367,12 +379,18 @@ export function packArtworkRelease(options: PackArtworkOptions): PackedArtworkRe
   const indexBytes = new TextEncoder().encode(`${JSON.stringify(indexObj, null, 2)}\n`);
   const indexGzipBytes = deterministicGzip(indexBytes);
 
-  const parts = [...partRecordsBySha.values()].sort(
+  const parts = [...partRecordsByBucket.values()].sort(
     (a, b) =>
       compareCodeUnits(a.group, b.group) ||
       compareCodeUnits(a.variant, b.variant) ||
       compareCodeUnits(a.sha256, b.sha256),
   );
+  const currentTagParts = parts.filter((p) => p.releaseTag === tag).length;
+  if (newParts.size !== currentTagParts) {
+    throw new ArtworkContractError(
+      `internal packer mismatch: emitted ${newParts.size} ZIP(s) for ${currentTagParts} current-tag part(s)`,
+    );
+  }
 
   const diff = diffArtworkIndexes(indexObj, options.baseline);
   const coverageObj = buildArtworkCoverage({

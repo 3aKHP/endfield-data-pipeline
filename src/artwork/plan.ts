@@ -10,6 +10,8 @@
  */
 import { at, entriesOf, str, valuesOf, wordOf, type Row } from "../reading/json.js";
 import {
+  ArtworkContractError,
+  canonicalJson,
   compareCodeUnits,
   sortArtworkReferences,
   type ArtworkReference,
@@ -22,7 +24,13 @@ import {
 } from "./eligibility.js";
 import { ARTWORK_ASSET_PREFIXES, type ArtworkAssetIndex } from "./locator.js";
 
-import { extractPairedImageTags, extractPosterCharAndStem, fileStem, normalizeIdStem } from "./planTags.js";
+import {
+  extractPairedImageTags,
+  extractPosterCharAndStem,
+  fileStem,
+  normalizeIdStem,
+  validateImageTagAttrs,
+} from "./planTags.js";
 export { extractPairedImageTags, type ParsedImageTag } from "./planTags.js";
 
 export interface PlannedArtwork {
@@ -97,6 +105,30 @@ function characterNames(
   return names;
 }
 
+function registerOrMergeArtwork(
+  artworksById: Map<string, PlannedArtwork>,
+  candidate: PlannedArtwork,
+): void {
+  const existing = artworksById.get(candidate.id);
+  if (!existing) {
+    artworksById.set(candidate.id, candidate);
+    return;
+  }
+  if (
+    existing.assetPath.toLowerCase() !== candidate.assetPath.toLowerCase() ||
+    existing.bundleFile !== candidate.bundleFile ||
+    existing.group !== candidate.group ||
+    existing.kind !== candidate.kind ||
+    existing.variantHint !== candidate.variantHint ||
+    canonicalJson(existing.sequence) !== canonicalJson(candidate.sequence)
+  ) {
+    throw new ArtworkContractError(
+      `conflicting distinct assets resolve to artwork ID ${candidate.id}: ${existing.assetPath} vs ${candidate.assetPath}`,
+    );
+  }
+  existing.references.push(...candidate.references);
+}
+
 /**
  * Build the complete deterministic artwork plan across `character`, `sns`,
  * and `reading` groups without decoding any textures yet.
@@ -104,6 +136,8 @@ function characterNames(
 export function buildArtworkPlan(inputs: ArtworkPlanInputs): ArtworkPlan {
   const artworksById = new Map<string, PlannedArtwork>();
   const diagnostics: InternalPlanDiagnostic[] = [];
+  const addDiag = (category: InternalPlanDiagnostic["category"], subject: string, detail: string) =>
+    diagnostics.push({ category, subject, detail });
   let preloadExcluded = 0;
   let unknownEligibility = 0;
 
@@ -115,6 +149,9 @@ export function buildArtworkPlan(inputs: ArtworkPlanInputs): ArtworkPlan {
   const portraitFiles = inputs.assetIndex.listByPrefix(ARTWORK_ASSET_PREFIXES.portrait);
   const posterFiles = inputs.assetIndex.listByPrefix(ARTWORK_ASSET_PREFIXES.poster);
   const charTableEntries = new Map(entriesOf(inputs.characterTable));
+  const excludedPostersLower = new Set(
+    [...inputs.eligibility.excludedPosterFiles].map((f) => f.toLowerCase()),
+  );
 
   const allKnownCharIds = new Set<string>([
     ...charTableEntries.keys(),
@@ -124,6 +161,12 @@ export function buildArtworkPlan(inputs: ArtworkPlanInputs): ArtworkPlan {
   const portraitByChar = new Map<string, { assetPath: string; bundleFile: string }>();
   for (const item of portraitFiles) {
     const cid = fileStem(item.assetPath);
+    const prev = portraitByChar.get(cid);
+    if (prev && prev.assetPath.toLowerCase() !== item.assetPath.toLowerCase()) {
+      throw new ArtworkContractError(
+        `conflicting portrait assets for ${cid}: ${prev.assetPath} vs ${item.assetPath}`,
+      );
+    }
     portraitByChar.set(cid, item);
     allKnownCharIds.add(cid);
   }
@@ -134,9 +177,19 @@ export function buildArtworkPlan(inputs: ArtworkPlanInputs): ArtworkPlan {
   >();
   for (const item of posterFiles) {
     const baseName = item.assetPath.split("/").at(-1) ?? "";
-    if (inputs.eligibility.excludedPosterFiles.has(baseName)) continue;
+    if (
+      inputs.eligibility.excludedPosterFiles.has(baseName) ||
+      excludedPostersLower.has(baseName.toLowerCase())
+    ) {
+      continue;
+    }
     const parsed = extractPosterCharAndStem(baseName, allKnownCharIds);
-    if (!parsed) continue;
+    if (!parsed) {
+      unknownEligibility += 1;
+      addDiag("unknown_eligibility", baseName, `unexplained poster filename not in excludedPosterFiles: ${item.assetPath}`);
+      continue;
+    }
+    allKnownCharIds.add(parsed.charId);
     const list = postersByChar.get(parsed.charId) ?? [];
     list.push({ assetPath: item.assetPath, bundleFile: item.bundleFile, stem: parsed.stem });
     postersByChar.set(parsed.charId, list);
@@ -150,28 +203,23 @@ export function buildArtworkPlan(inputs: ArtworkPlanInputs): ArtworkPlan {
     const posters = (postersByChar.get(charId) ?? []).sort((a, b) =>
       compareCodeUnits(a.assetPath, b.assetPath),
     );
-    const anyLocked =
-      (portrait ? isLocked(portrait.bundleFile) : false) ||
-      posters.some((p) => isLocked(p.bundleFile));
-    const status = classifyCharacterEligibility(inputs.eligibility, charId, anyLocked);
+    const assetBundles = [
+      ...(portrait ? [portrait.bundleFile] : []),
+      ...posters.map((p) => p.bundleFile),
+    ];
+    const allAssetsLocked =
+      assetBundles.length > 0 && assetBundles.every((bundle) => isLocked(bundle));
+    const status = classifyCharacterEligibility(inputs.eligibility, charId, allAssetsLocked);
 
     if (status === "excluded_placeholder") continue;
     if (status === "preload") {
-      preloadExcluded += (portrait ? 1 : 0) + posters.length;
-      diagnostics.push({
-        category: "preload_excluded",
-        subject: charId,
-        detail: `excluded ${(portrait ? 1 : 0) + posters.length} preloaded character assets`,
-      });
+      preloadExcluded += assetBundles.length;
+      addDiag("preload_excluded", charId, `excluded ${assetBundles.length} preloaded character assets`);
       continue;
     }
     if (status === "unknown") {
       unknownEligibility += 1;
-      diagnostics.push({
-        category: "unknown_eligibility",
-        subject: charId,
-        detail: "character not in versioned eligibility allowlist and not embargo-encrypted",
-      });
+      addDiag("unknown_eligibility", charId, "character not in versioned eligibility allowlist and not fully embargo-encrypted");
       continue;
     }
 
@@ -183,9 +231,8 @@ export function buildArtworkPlan(inputs: ArtworkPlanInputs): ArtworkPlan {
     charExpectedEligible += 1 + posters.length;
     if (portrait) {
       charLocated += 1;
-      const id = `art:character:portrait:${charId}`;
-      artworksById.set(id, {
-        id,
+      registerOrMergeArtwork(artworksById, {
+        id: `art:character:portrait:${charId}`,
         group: "character",
         kind: "portrait",
         title: `${displayName} · 全身立绘`,
@@ -200,9 +247,8 @@ export function buildArtworkPlan(inputs: ArtworkPlanInputs): ArtworkPlan {
 
     for (const poster of posters) {
       charLocated += 1;
-      const id = `art:character:potential:${charId}:${poster.stem}`;
-      artworksById.set(id, {
-        id,
+      registerOrMergeArtwork(artworksById, {
+        id: `art:character:potential:${charId}:${poster.stem}`,
         group: "character",
         kind: "potential",
         title: `${displayName} · 潜能插画 ${poster.stem}`,
@@ -242,47 +288,30 @@ export function buildArtworkPlan(inputs: ArtworkPlanInputs): ArtworkPlan {
         const located = inputs.assetIndex.resolve(candidatePath);
         if (!located) {
           snsUnboundTextRefs++;
-          diagnostics.push({
-            category: "unbound_sns_ref",
-            subject: `${scene}#${nodeId}[${refIndex}]`,
-            detail: `SNS media ref ${rawRef} not found in asset index`,
-          });
+          addDiag("unbound_sns_ref", `${scene}#${nodeId}[${refIndex}]`, `SNS media ref ${rawRef} not found in asset index`);
           continue;
         }
         snsBoundRefs++;
         usedSnsPaths.add(located.assetPath.toLowerCase());
 
         const stem = normalizeIdStem(fileStem(located.assetPath));
-        const id = `art:sns:message_image:${stem}`;
-        const ref: ArtworkReference = {
-          scheme: "sns_node",
-          scene,
-          at: nodeId,
-          refIndex,
-          rawRef,
-        };
-        const existing = artworksById.get(id);
-        if (existing) {
-          existing.references.push(ref);
-        } else {
-          const hint: "m" | "f" | null = stem.endsWith("_m")
-            ? "m"
-            : stem.endsWith("_f")
-              ? "f"
-              : null;
-          artworksById.set(id, {
-            id,
-            group: "sns",
-            kind: "message_image",
-            title: `通讯配图 · ${fileStem(located.assetPath)}`,
-            subject: null,
-            variantHint: hint,
-            sequence: null,
-            references: [ref],
-            assetPath: located.assetPath,
-            bundleFile: located.bundleFile,
-          });
-        }
+        const hint: "m" | "f" | null = stem.endsWith("_m")
+          ? "m"
+          : stem.endsWith("_f")
+            ? "f"
+            : null;
+        registerOrMergeArtwork(artworksById, {
+          id: `art:sns:message_image:${stem}`,
+          group: "sns",
+          kind: "message_image",
+          title: `通讯配图 · ${fileStem(located.assetPath)}`,
+          subject: null,
+          variantHint: hint,
+          sequence: null,
+          references: [{ scheme: "sns_node", scene, at: nodeId, refIndex, rawRef }],
+          assetPath: located.assetPath,
+          bundleFile: located.bundleFile,
+        });
       }
     }
   }
@@ -321,6 +350,12 @@ export function buildArtworkPlan(inputs: ArtworkPlanInputs): ArtworkPlan {
           rawTag: tag.rawInner,
         };
 
+        const attrErr = validateImageTagAttrs(tag);
+        if (attrErr) {
+          addDiag("unbound_reading_tag", `${richContentId}#${segIndex}`, attrErr);
+          continue;
+        }
+
         const isGenderPair = tag.rawInner.startsWith("fm//");
         const cleanBody = isGenderPair ? tag.rawInner.slice(4) : tag.rawInner;
         const relStem = cleanBody.replace(/^Reading\//i, "");
@@ -328,12 +363,9 @@ export function buildArtworkPlan(inputs: ArtworkPlanInputs): ArtworkPlan {
         if (isGenderPair) {
           const mLoc = inputs.assetIndex.resolve(`${ARTWORK_ASSET_PREFIXES.reading}${relStem}_m.png`);
           const fLoc = inputs.assetIndex.resolve(`${ARTWORK_ASSET_PREFIXES.reading}${relStem}_f.png`);
-          if (!mLoc && !fLoc) {
-            diagnostics.push({
-              category: "unbound_reading_tag",
-              subject: `${richContentId}#${segIndex}`,
-              detail: `gender pair reading tag ${tag.rawInner} unresolved`,
-            });
+          if (!mLoc || !fLoc) {
+            const missing = !mLoc && !fLoc ? "_m and _f" : !mLoc ? "_m" : "_f";
+            addDiag("unbound_reading_tag", `${richContentId}#${segIndex}`, `gender pair reading tag ${tag.rawInner} missing ${missing} asset`);
             continue;
           }
           readingBoundTags++;
@@ -341,37 +373,25 @@ export function buildArtworkPlan(inputs: ArtworkPlanInputs): ArtworkPlan {
             ["m", mLoc],
             ["f", fLoc],
           ] as const) {
-            if (!loc) continue;
             readingExpandedCandidates++;
             const stem = normalizeIdStem(fileStem(loc.assetPath));
-            const id = `art:reading:illustration:${stem}`;
-            const existing = artworksById.get(id);
-            if (existing) {
-              existing.references.push(ref);
-            } else {
-              artworksById.set(id, {
-                id,
-                group: "reading",
-                kind: "illustration",
-                title: `阅读插图 · ${fileStem(loc.assetPath)}`,
-                subject: null,
-                variantHint: hint,
-                sequence: null,
-                references: [ref],
-                assetPath: loc.assetPath,
-                bundleFile: loc.bundleFile,
-              });
-            }
+            registerOrMergeArtwork(artworksById, {
+              id: `art:reading:illustration:${stem}`,
+              group: "reading",
+              kind: "illustration",
+              title: `阅读插图 · ${fileStem(loc.assetPath)}`,
+              subject: null,
+              variantHint: hint,
+              sequence: null,
+              references: [ref],
+              assetPath: loc.assetPath,
+              bundleFile: loc.bundleFile,
+            });
           }
         } else if (tag.frameCount !== null && tag.frameCount > 1) {
-          const repPath = `${ARTWORK_ASSET_PREFIXES.reading}${relStem}_001.png`;
-          const repLoc = inputs.assetIndex.resolve(repPath);
+          const repLoc = inputs.assetIndex.resolve(`${ARTWORK_ASSET_PREFIXES.reading}${relStem}_001.png`);
           if (!repLoc) {
-            diagnostics.push({
-              category: "unbound_reading_tag",
-              subject: `${richContentId}#${segIndex}`,
-              detail: `sequence reading tag ${tag.rawInner} missing representative _001 frame`,
-            });
+            addDiag("unbound_reading_tag", `${richContentId}#${segIndex}`, `sequence reading tag ${tag.rawInner} missing representative _001 frame`);
             continue;
           }
           let verifiedFrames = 0;
@@ -383,63 +403,43 @@ export function buildArtworkPlan(inputs: ArtworkPlanInputs): ArtworkPlan {
           }
           readingBoundTags++;
           readingExpandedCandidates++;
-          const stem = normalizeIdStem(relStem);
-          const id = `art:reading:illustration:${stem}`;
-          const existing = artworksById.get(id);
-          if (existing) {
-            existing.references.push(ref);
-          } else {
-            artworksById.set(id, {
-              id,
-              group: "reading",
-              kind: "illustration",
-              title: `阅读序列插图 · ${relStem}`,
-              subject: null,
-              variantHint: null,
-              sequence: {
-                frameCount: tag.frameCount,
-                frameRate: tag.frameRate ?? 1,
-                representativeFrame: 1,
-                verifiedFrames,
-              },
-              references: [ref],
-              assetPath: repLoc.assetPath,
-              bundleFile: repLoc.bundleFile,
-            });
-          }
+          registerOrMergeArtwork(artworksById, {
+            id: `art:reading:illustration:${normalizeIdStem(relStem)}`,
+            group: "reading",
+            kind: "illustration",
+            title: `阅读序列插图 · ${relStem}`,
+            subject: null,
+            variantHint: null,
+            sequence: {
+              frameCount: tag.frameCount,
+              frameRate: tag.frameRate ?? 1,
+              representativeFrame: 1,
+              verifiedFrames,
+            },
+            references: [ref],
+            assetPath: repLoc.assetPath,
+            bundleFile: repLoc.bundleFile,
+          });
         } else {
-          const singleLoc = inputs.assetIndex.resolve(
-            `${ARTWORK_ASSET_PREFIXES.reading}${relStem}.png`,
-          );
+          const singleLoc = inputs.assetIndex.resolve(`${ARTWORK_ASSET_PREFIXES.reading}${relStem}.png`);
           if (!singleLoc) {
-            diagnostics.push({
-              category: "unbound_reading_tag",
-              subject: `${richContentId}#${segIndex}`,
-              detail: `reading tag ${tag.rawInner} unresolved`,
-            });
+            addDiag("unbound_reading_tag", `${richContentId}#${segIndex}`, `reading tag ${tag.rawInner} unresolved`);
             continue;
           }
           readingBoundTags++;
           readingExpandedCandidates++;
-          const stem = normalizeIdStem(fileStem(singleLoc.assetPath));
-          const id = `art:reading:illustration:${stem}`;
-          const existing = artworksById.get(id);
-          if (existing) {
-            existing.references.push(ref);
-          } else {
-            artworksById.set(id, {
-              id,
-              group: "reading",
-              kind: "illustration",
-              title: `阅读插图 · ${fileStem(singleLoc.assetPath)}`,
-              subject: null,
-              variantHint: null,
-              sequence: null,
-              references: [ref],
-              assetPath: singleLoc.assetPath,
-              bundleFile: singleLoc.bundleFile,
-            });
-          }
+          registerOrMergeArtwork(artworksById, {
+            id: `art:reading:illustration:${normalizeIdStem(fileStem(singleLoc.assetPath))}`,
+            group: "reading",
+            kind: "illustration",
+            title: `阅读插图 · ${fileStem(singleLoc.assetPath)}`,
+            subject: null,
+            variantHint: null,
+            sequence: null,
+            references: [ref],
+            assetPath: singleLoc.assetPath,
+            bundleFile: singleLoc.bundleFile,
+          });
         }
       }
     }
