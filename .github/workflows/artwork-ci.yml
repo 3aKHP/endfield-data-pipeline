@@ -1,0 +1,59 @@
+name: Artwork CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "config/artwork-eligibility.json"
+      - "docs/artwork-contract.md"
+      - "src/artwork/**"
+      - "src/reading/formats/bundle.ts"
+      - "tests/artwork/**"
+      - "tests/fixtures/artwork/**"
+      - "tools/tex-adapter/**"
+      - ".github/workflows/artwork-ci.yml"
+  pull_request:
+    paths:
+      - "config/artwork-eligibility.json"
+      - "docs/artwork-contract.md"
+      - "src/artwork/**"
+      - "src/reading/formats/bundle.ts"
+      - "tests/artwork/**"
+      - "tests/fixtures/artwork/**"
+      - "tools/tex-adapter/**"
+      - ".github/workflows/artwork-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  artwork-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Sync controlled Python tex-adapter environment
+        working-directory: tools/tex-adapter
+        run: |
+          uv sync --frozen --python 3.11
+          uv run --frozen python check_env.py
+
+      - name: Typecheck and run zero-network artwork tests
+        env:
+          EFDP_RUN_TEX_ADAPTER_TESTS: "1"
+        run: |
+          bun run typecheck
+          bun test tests/artwork/ tests/reading/formats.test.ts

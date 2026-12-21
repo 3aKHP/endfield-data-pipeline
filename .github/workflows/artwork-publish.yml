@@ -1,0 +1,207 @@
+name: Artwork Publish (Manual Controlled)
+
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_run_id:
+        description: "Workflow run ID containing the candidate artwork package artifact"
+        required: true
+        type: string
+      artifact_name:
+        description: "Workflow artifact name containing the artwork package, build-report.json, and acceptance.json"
+        required: true
+        type: string
+      expected_manifest_sha256:
+        description: "Expected 64-hex SHA-256 of artwork.manifest.json"
+        required: true
+        type: string
+      revision:
+        description: "Explicit revision number for content_revision or compaction (leave empty for new_version r1)"
+        required: false
+        default: ""
+        type: string
+      register_baseline:
+        description: "Set true ONLY for the initial r1 artwork release when no baseline exists"
+        required: false
+        default: false
+        type: boolean
+      approve_removed:
+        description: "Comma-separated approved removed artwork IDs (leave empty unless explicitly reviewed)"
+        required: false
+        default: ""
+        type: string
+      execute:
+        description: "Set true to perform real 3-stage GitHub Release publication (default: dry-run)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: artwork-publish
+  cancel-in-progress: false
+
+jobs:
+  verify-candidate:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Validate dispatch inputs
+        env:
+          ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id }}
+          EXPECTED_SHA: ${{ inputs.expected_manifest_sha256 }}
+          REV: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$ARTIFACT_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::artifact_run_id must be a numeric workflow run ID."
+            exit 1
+          fi
+          if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::expected_manifest_sha256 must be a lowercase 64-hex SHA-256."
+            exit 1
+          fi
+          if [ -n "$REV" ] && [[ ! "$REV" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::revision must be a positive integer."
+            exit 1
+          fi
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Download candidate artwork artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          run-id: ${{ inputs.artifact_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: .artwork-candidate
+
+      - name: Verify candidate digest, package integrity, and publish dry-run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EFDP_REPO: ${{ github.repository }}
+          EXPECTED_SHA: ${{ inputs.expected_manifest_sha256 }}
+          REV: ${{ inputs.revision }}
+          REG_BASE: ${{ inputs.register_baseline }}
+          APPROVE_REMOVED: ${{ inputs.approve_removed }}
+          EXEC: ${{ inputs.execute }}
+        run: |
+          set -euo pipefail
+          PKG_DIR=".artwork-candidate"
+          if [ -f ".artwork-candidate/package/artwork.manifest.json" ]; then
+            PKG_DIR=".artwork-candidate/package"
+          fi
+          if [ ! -f "$PKG_DIR/artwork.manifest.json" ]; then
+            echo "::error::artwork.manifest.json not found in downloaded artifact."
+            exit 1
+          fi
+          ACTUAL_SHA="$(sha256sum "$PKG_DIR/artwork.manifest.json" | awk '{print $1}')"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::manifest SHA-256 mismatch: expected $EXPECTED_SHA, got $ACTUAL_SHA"
+            exit 1
+          fi
+
+          bun run src/cli.ts artwork verify --dir "$PKG_DIR"
+
+          args=(artwork publish --dir "$PKG_DIR")
+          if [ -f ".artwork-candidate/build-report.json" ]; then
+            args+=(--build-report ".artwork-candidate/build-report.json")
+          elif [ "$EXEC" = "true" ]; then
+            echo "::error::build-report.json is required in the artifact when execute=true."
+            exit 1
+          fi
+          if [ -f ".artwork-candidate/acceptance.json" ]; then
+            args+=(--acceptance ".artwork-candidate/acceptance.json")
+          elif [ "$EXEC" = "true" ]; then
+            echo "::error::acceptance.json is required in the artifact when execute=true."
+            exit 1
+          fi
+          if [ -n "$REV" ]; then args+=(--revision "$REV"); fi
+          if [ "$REG_BASE" = "true" ]; then args+=(--register-baseline); fi
+          if [ -n "$APPROVE_REMOVED" ]; then args+=(--approve-removed "$APPROVE_REMOVED"); fi
+
+          bun run src/cli.ts "${args[@]}"
+
+  publish:
+    needs: [verify-candidate]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && inputs.execute == true
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Download verified candidate artwork artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          run-id: ${{ inputs.artifact_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: .artwork-candidate
+
+      - name: Publish verified artwork release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EFDP_REPO: ${{ github.repository }}
+          EXPECTED_SHA: ${{ inputs.expected_manifest_sha256 }}
+          REV: ${{ inputs.revision }}
+          REG_BASE: ${{ inputs.register_baseline }}
+          APPROVE_REMOVED: ${{ inputs.approve_removed }}
+        run: |
+          set -euo pipefail
+          PKG_DIR=".artwork-candidate"
+          if [ -f ".artwork-candidate/package/artwork.manifest.json" ]; then
+            PKG_DIR=".artwork-candidate/package"
+          fi
+          ACTUAL_SHA="$(sha256sum "$PKG_DIR/artwork.manifest.json" | awk '{print $1}')"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::manifest SHA-256 mismatch on publish job: expected $EXPECTED_SHA, got $ACTUAL_SHA"
+            exit 1
+          fi
+          if [ ! -f ".artwork-candidate/build-report.json" ]; then
+            echo "::error::missing required .artwork-candidate/build-report.json for --execute."
+            exit 1
+          fi
+          if [ ! -f ".artwork-candidate/acceptance.json" ]; then
+            echo "::error::missing required .artwork-candidate/acceptance.json for --execute."
+            exit 1
+          fi
+
+          args=(
+            artwork publish
+            --dir "$PKG_DIR"
+            --execute
+            --build-report ".artwork-candidate/build-report.json"
+            --acceptance ".artwork-candidate/acceptance.json"
+          )
+          if [ -n "$REV" ]; then args+=(--revision "$REV"); fi
+          if [ "$REG_BASE" = "true" ]; then args+=(--register-baseline); fi
+          if [ -n "$APPROVE_REMOVED" ]; then args+=(--approve-removed "$APPROVE_REMOVED"); fi
+
+          bun run src/cli.ts "${args[@]}"

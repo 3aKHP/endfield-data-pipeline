@@ -16,6 +16,7 @@ import { runPackage } from "./pipeline/package.js";
 import { runPublish } from "./pipeline/publish.js";
 import type { CheckState, DatasetsConfig, ProbesConfig } from "./pipeline/types.js";
 import { runValidate } from "./pipeline/validate.js";
+import { runArtworkCli } from "./artwork/cli.js";
 import { runReadingCli } from "./reading/cli.js";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -96,9 +97,13 @@ async function readSavedState(stateFile: string): Promise<CheckState> {
 }
 
 async function main(): Promise<void> {
-  // Text snapshots have their own command tree and exit codes.
+  // Text snapshots and artwork releases have their own command trees and exit codes.
   if (process.argv[2] === "reading") {
     process.exitCode = await runReadingCli(process.argv.slice(3));
+    return;
+  }
+  if (process.argv[2] === "artwork") {
+    process.exitCode = await runArtworkCli(process.argv.slice(3));
     return;
   }
 
@@ -287,6 +292,7 @@ async function main(): Promise<void> {
           "  publish   Publish Release (dry-run by default; pass --execute to publish)",
           "  run       Execute full pipeline end-to-end",
           "  reading   Text snapshots: build, check, diff, publish (see 'efdp reading help')",
+          "  artwork   Artwork assets: build, verify, compact, publish (see 'efdp artwork help')",
         ].join("\n"),
       );
     }
