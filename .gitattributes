@@ -1,3 +1,5 @@
-# Ensure frozen artwork JSON fixtures preserve exact LF bytes on Windows checkouts
-# so SHA-256 and byte-length contract checks match across Linux, macOS, and Windows.
+# Ensure frozen artwork JSON fixtures and versioned eligibility allowlist preserve
+# exact LF bytes on Windows checkouts so SHA-256 and byte-length contract checks
+# match across Linux, macOS, and Windows.
 tests/fixtures/artwork/**/*.json text eol=lf
+config/artwork-eligibility.json text eol=lf

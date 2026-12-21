@@ -8,6 +8,7 @@ import hashlib
 import importlib.metadata
 import io
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -365,12 +366,20 @@ def _validate_sprite_against_texture(sprite: Any, texture: Any) -> None:
     if rect is None:
         raise AdapterJobError("sprite_atlas", "Sprite is missing m_Rect")
 
-    tex_w = float(getattr(texture, "m_Width", 0))
-    tex_h = float(getattr(texture, "m_Height", 0))
-    rx = float(getattr(rect, "x", 0.0))
-    ry = float(getattr(rect, "y", 0.0))
-    rw = float(getattr(rect, "width", 0.0))
-    rh = float(getattr(rect, "height", 0.0))
+    try:
+        tex_w = float(getattr(texture, "m_Width", 0))
+        tex_h = float(getattr(texture, "m_Height", 0))
+        rx = float(getattr(rect, "x", 0.0))
+        ry = float(getattr(rect, "y", 0.0))
+        rw = float(getattr(rect, "width", 0.0))
+        rh = float(getattr(rect, "height", 0.0))
+    except (TypeError, ValueError) as exc:
+        raise AdapterJobError("sprite_atlas", f"Sprite m_Rect has non-numeric values: {exc}") from exc
+    if not all(math.isfinite(v) for v in (tex_w, tex_h, rx, ry, rw, rh)):
+        raise AdapterJobError(
+            "sprite_atlas",
+            f"Sprite m_Rect ({rx}, {ry}, {rw}x{rh}) or Texture2D ({tex_w}x{tex_h}) contains non-finite values",
+        )
     if (
         abs(rx) > M_RECT_TOLERANCE_PX
         or abs(ry) > M_RECT_TOLERANCE_PX
@@ -425,6 +434,7 @@ def select_target_assets(env: Any, asset_path: str) -> tuple[Any, Any | None]:
         sample = ", ".join(externals[:5])
         raise AdapterJobError("external_dependency", f"Bundle declares external dependencies: {sample}")
 
+    container_paths: set[str] = set()
     container_map: dict[str, list[ObjKey]] = {}
     key_to_containers: dict[ObjKey, set[str]] = {}
     textures_by_key: dict[ObjKey, Any] = {}
@@ -441,6 +451,7 @@ def select_target_assets(env: Any, asset_path: str) -> tuple[Any, Any | None]:
         if tname == "AssetBundle":
             for raw_path, asset_info in _iter_container_entries(parsed):
                 norm_path = _normalize_asset_path(raw_path)
+                container_paths.add(norm_path)
                 asset_pptr = getattr(asset_info, "asset", asset_info)
                 if _pptr_file_id(asset_pptr) != 0:
                     raise AdapterJobError(
@@ -468,9 +479,9 @@ def select_target_assets(env: Any, asset_path: str) -> tuple[Any, Any | None]:
     selected_sprite: Any | None = None
     selected_sprite_key: ObjKey | None = None
 
-    # 1. Exact container path match
-    matched_keys = container_map.get(target_path, [])
-    if matched_keys:
+    # 1. Exact container path match (if registered in m_Container, never fall through on mismatch)
+    if target_path in container_paths:
+        matched_keys = container_map.get(target_path, [])
         matched_sprites = [(k, sprites_by_key[k]) for k in matched_keys if k in sprites_by_key]
         matched_textures = [(k, textures_by_key[k]) for k in matched_keys if k in textures_by_key]
 
@@ -490,6 +501,11 @@ def select_target_assets(env: Any, asset_path: str) -> tuple[Any, Any | None]:
             raise AdapterJobError(
                 "asset_not_found",
                 f"Container path {asset_path!r} ambiguously matches {len(matched_textures)} textures",
+            )
+        else:
+            raise AdapterJobError(
+                "asset_not_found",
+                f"Container path {asset_path!r} does not resolve to a Texture2D or Sprite",
             )
 
     # 2. Exact Sprite.m_Name or Texture2D.m_Name stem match (rejecting foreign-owned or ambiguous matches)
@@ -557,6 +573,22 @@ def select_target_assets(env: Any, asset_path: str) -> tuple[Any, Any | None]:
                 f"Sole Texture2D name {sole_name!r} conflicts with expected stem {target_stem!r}",
             )
         selected_tex_key, selected_texture = sole_key, sole_tex
+
+    # Consistent foreign-ownership check after EVERY resolution branch
+    if selected_sprite_key is not None and _owned_by_other_container(
+        selected_sprite_key, target_path, key_to_containers
+    ):
+        raise AdapterJobError(
+            "asset_not_found",
+            f"Selected Sprite belongs to a different container path than {asset_path!r}",
+        )
+    if selected_tex_key is not None and _owned_by_other_container(
+        selected_tex_key, target_path, key_to_containers
+    ):
+        raise AdapterJobError(
+            "asset_not_found",
+            f"Selected Texture2D belongs to a different container path than {asset_path!r}",
+        )
 
     # Reject multi-sprite sheets sharing the same Texture2D, and attach the sole referencing sprite
     if selected_tex_key is not None:

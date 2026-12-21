@@ -23,6 +23,7 @@ import {
   type ArtworkManifest,
   type StoreZipEntryInfo,
 } from "./contract.js";
+import { parseJsonNoDuplicateKeys } from "./strictJson.js";
 
 function readBoundedFile(
   filePath: string,
@@ -61,7 +62,9 @@ export function verifyLocalArtworkDir(dir: string): {
   const coveragePath = join(dir, ARTWORK_FILES.coverage);
 
   const manifestRaw = readBoundedFile(manifestPath, ARTWORK_MANIFEST_MAX_BYTES, ARTWORK_FILES.manifest);
-  const manifest = parseArtworkManifest(JSON.parse(manifestRaw.toString("utf8")));
+  const manifest = parseArtworkManifest(
+    parseJsonNoDuplicateKeys(manifestRaw.toString("utf8"), ARTWORK_FILES.manifest),
+  );
   const manifestSha256 = sha256Hex(manifestRaw);
 
   const indexGzRaw = readBoundedFile(
@@ -77,7 +80,9 @@ export function verifyLocalArtworkDir(dir: string): {
   if (indexRaw.length !== manifest.index.bytes || sha256Hex(indexRaw) !== manifest.index.sha256) {
     throw new Error("uncompressed artwork.index.json length or SHA-256 mismatch");
   }
-  const index = parseArtworkIndex(JSON.parse(indexRaw.toString("utf8")));
+  const index = parseArtworkIndex(
+    parseJsonNoDuplicateKeys(indexRaw.toString("utf8"), ARTWORK_FILES.index),
+  );
 
   const coverageRaw = readBoundedFile(
     coveragePath,
@@ -88,7 +93,9 @@ export function verifyLocalArtworkDir(dir: string): {
   if (sha256Hex(coverageRaw) !== manifest.coverage.sha256) {
     throw new Error("artwork.coverage.json SHA-256 mismatch");
   }
-  const coverage = parseArtworkCoverage(JSON.parse(coverageRaw.toString("utf8")));
+  const coverage = parseArtworkCoverage(
+    parseJsonNoDuplicateKeys(coverageRaw.toString("utf8"), ARTWORK_FILES.coverage),
+  );
 
   validateArtworkPackage(manifest, index, coverage);
 

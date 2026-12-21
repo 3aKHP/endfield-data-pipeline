@@ -90,23 +90,13 @@ function buildKnownCharLookup(knownCharIds: ReadonlySet<string>): Map<string, st
   return map;
 }
 
-function resolveCanonicalCharId(
-  candidate: string,
-  knownByLower: ReadonlyMap<string, string | null>,
-): string | null {
-  const lower = candidate.toLowerCase();
-  if (knownByLower.has(lower)) {
-    return knownByLower.get(lower) ?? null;
-  }
-  return CHAR_ID_TOKEN_RE.test(lower) ? lower : null;
-}
-
 /**
- * Parse a poster filename into `{ charId, stem }` using strict filename-boundary
- * rules (`pic_N_<charId>`, `pic_N_exM_<charId>`, `pic_N_<charId>_exM`,
- * `<charId>_pic_N[_exM]`, or exact `<charId>`). Never performs unrestricted
- * substring matching, so prefix-colliding IDs (`chr_0001_foo_extra` vs
- * `chr_0001_foo`) and unexplained filenames are never misattributed.
+ * Parse a poster filename into `{ charId, stem }` by evaluating ALL supported
+ * filename-boundary interpretations (`pic_N_exM_<charId>`, `pic_N_<charId>[_exM]`,
+ * `<charId>_pic_N[_exM]`, and exact `<charId>`). If more than one distinct
+ * character ID matches (for example `chr_0001_foo_pic_1.png` matching both exact
+ * known `chr_0001_foo_pic_1` and suffix-parsed `chr_0001_foo`), returns `null`
+ * so the caller treats the file as ambiguous/unknown and halts the gate.
  */
 export function extractPosterCharAndStem(
   filename: string,
@@ -116,10 +106,11 @@ export function extractPosterCharAndStem(
   if (!base || base.includes("/") || base.includes("\\")) return null;
   const knownByLower = buildKnownCharLookup(knownCharIds);
 
+  const candidates: Array<{ rawChar: string; stem: string }> = [];
+
   const prefixEx = PIC_PREFIX_EX_RE.exec(base);
   if (prefixEx) {
-    const charId = resolveCanonicalCharId(prefixEx[2]!, knownByLower);
-    return charId ? { charId, stem: normalizeIdStem(prefixEx[1]!) } : null;
+    candidates.push({ rawChar: prefixEx[2]!, stem: normalizeIdStem(prefixEx[1]!) });
   }
 
   const prefix = PIC_PREFIX_RE.exec(base);
@@ -128,32 +119,46 @@ export function extractPosterCharAndStem(
     const midPart = prefix[2]!;
     const exPart = prefix[3];
     if (exPart) {
-      const fullLower = `${midPart}_${exPart}`.toLowerCase();
-      const shortLower = midPart.toLowerCase();
-      const hasFull = knownByLower.has(fullLower);
-      const hasShort = knownByLower.has(shortLower);
-      if (hasFull && hasShort) return null;
-      if (hasFull) {
-        const canonical = knownByLower.get(fullLower);
-        return canonical ? { charId: canonical, stem: normalizeIdStem(picPart) } : null;
-      }
-      const charId = resolveCanonicalCharId(midPart, knownByLower);
-      return charId ? { charId, stem: normalizeIdStem(`${picPart}_${exPart}`) } : null;
+      candidates.push({ rawChar: `${midPart}_${exPart}`, stem: normalizeIdStem(picPart) });
+      candidates.push({ rawChar: midPart, stem: normalizeIdStem(`${picPart}_${exPart}`) });
+    } else {
+      candidates.push({ rawChar: midPart, stem: normalizeIdStem(picPart) });
     }
-    const charId = resolveCanonicalCharId(midPart, knownByLower);
-    return charId ? { charId, stem: normalizeIdStem(picPart) } : null;
   }
 
   const suffix = PIC_SUFFIX_RE.exec(base);
   if (suffix) {
-    const charId = resolveCanonicalCharId(suffix[1]!, knownByLower);
-    return charId ? { charId, stem: normalizeIdStem(suffix[2]!) } : null;
+    candidates.push({ rawChar: suffix[1]!, stem: normalizeIdStem(suffix[2]!) });
   }
 
-  const exactCharId = resolveCanonicalCharId(base, knownByLower);
-  if (exactCharId) {
-    return { charId: exactCharId, stem: "poster" };
+  candidates.push({ rawChar: base, stem: "poster" });
+
+  const knownMatches: Array<{ charId: string; stem: string }> = [];
+  const tokenMatches: Array<{ charId: string; stem: string }> = [];
+
+  for (const cand of candidates) {
+    const lower = cand.rawChar.toLowerCase();
+    if (knownByLower.has(lower)) {
+      const canonical = knownByLower.get(lower);
+      if (!canonical) return null; // case collision in knownCharIds
+      knownMatches.push({ charId: canonical, stem: cand.stem });
+    } else if (CHAR_ID_TOKEN_RE.test(lower)) {
+      tokenMatches.push({ charId: lower, stem: cand.stem });
+    }
   }
 
-  return null;
+  const pickUnique = (
+    matches: ReadonlyArray<{ charId: string; stem: string }>,
+  ): { charId: string; stem: string } | null => {
+    const distinctChars = new Set(matches.map((m) => m.charId));
+    if (distinctChars.size !== 1) return null;
+    const distinctStems = new Set(matches.map((m) => m.stem));
+    if (distinctStems.size !== 1) return null;
+    return matches[0]!;
+  };
+
+  if (knownMatches.length > 0) {
+    return pickUnique(knownMatches);
+  }
+  return pickUnique(tokenMatches);
 }

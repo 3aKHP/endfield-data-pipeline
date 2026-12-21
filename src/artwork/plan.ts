@@ -171,6 +171,7 @@ export function buildArtworkPlan(inputs: ArtworkPlanInputs): ArtworkPlan {
     allKnownCharIds.add(cid);
   }
 
+  const knownCharIdsForPosters = new Set(allKnownCharIds);
   const postersByChar = new Map<
     string,
     Array<{ assetPath: string; bundleFile: string; stem: string }>
@@ -183,10 +184,10 @@ export function buildArtworkPlan(inputs: ArtworkPlanInputs): ArtworkPlan {
     ) {
       continue;
     }
-    const parsed = extractPosterCharAndStem(baseName, allKnownCharIds);
+    const parsed = extractPosterCharAndStem(baseName, knownCharIdsForPosters);
     if (!parsed) {
       unknownEligibility += 1;
-      addDiag("unknown_eligibility", baseName, `unexplained poster filename not in excludedPosterFiles: ${item.assetPath}`);
+      addDiag("unknown_eligibility", baseName, `unexplained or ambiguous poster filename not in excludedPosterFiles: ${item.assetPath}`);
       continue;
     }
     allKnownCharIds.add(parsed.charId);

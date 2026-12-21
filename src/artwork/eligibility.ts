@@ -14,6 +14,7 @@ import {
   sha256Hex,
   type ArtworkEligibilityMeta,
 } from "./contract.js";
+import { parseJsonNoDuplicateKeys } from "./strictJson.js";
 
 export const ELIGIBILITY_SCHEMA = "efdp-artwork-eligibility/v1";
 
@@ -52,7 +53,10 @@ function asStringSet(value: unknown, label: string): Set<string> {
 /** Parse and validate an eligibility JSON buffer, computing its SHA-256 digest. */
 export function parseEligibilityConfig(rawBytes: Uint8Array): ArtworkEligibilityConfig {
   const allowlistSha256 = sha256Hex(rawBytes);
-  const parsed: unknown = JSON.parse(new TextDecoder().decode(rawBytes));
+  const parsed: unknown = parseJsonNoDuplicateKeys(
+    new TextDecoder().decode(rawBytes),
+    "artwork-eligibility.json",
+  );
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new ArtworkContractError("eligibility config must be a JSON object");
   }

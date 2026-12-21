@@ -1,5 +1,6 @@
 /** Shared strict JSON field parsers for `efdp-artwork/v1` validators. */
 import { ArtworkContractError } from "./contract.js";
+export { parseJsonNoDuplicateKeys } from "./strictJson.js";
 
 export const HEX64 = /^[a-f0-9]{64}$/;
 export const COMMIT40 = /^[a-f0-9]{40}$/;

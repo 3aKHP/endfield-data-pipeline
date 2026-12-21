@@ -223,6 +223,33 @@ no_rect_env = SimpleNamespace(files={"cab": SimpleNamespace(externals=[])}, obje
 tight_mesh_env = SimpleNamespace(files={"cab": SimpleNamespace(externals=[])}, objects=[reader("Texture2D", 10, tex_b), reader("Sprite", 11, make_sprite("char_b", 10, r=(0, 0, 64, 64), tr=(8, 6, 48, 52)))])
 shared_sheet_env = SimpleNamespace(files={"cab": SimpleNamespace(externals=[])}, objects=[reader("Texture2D", 10, tex_a), reader("Sprite", 11, make_sprite("char_a", 10)), reader("Sprite", 12, make_sprite("char_a_2", 10))])
 split_env = SimpleNamespace(files={"cab": SimpleNamespace(externals=[])}, objects=[reader("Texture2D", 10, tex_a), reader("Sprite", 11, make_sprite("char_a", 10, alpid=55))])
+# S5: exact container Sprite pointing to a Texture2D owned by a DIFFERENT container path
+foreign_spr_tex_env = SimpleNamespace(
+    files={"cab": SimpleNamespace(externals=[])},
+    objects=[
+        reader("AssetBundle", 1, SimpleNamespace(m_Container=[
+            ("Assets/Art/Char_A.png", SimpleNamespace(asset=pptr(11))),
+            ("Assets/Art/Char_B.png", SimpleNamespace(asset=pptr(20))),
+        ])),
+        reader("Sprite", 11, make_sprite("char_a", 20)),
+        reader("Texture2D", 20, tex_b),
+    ],
+)
+# S5: exact container path exists but points to non-Texture2D/Sprite (must NOT fall through)
+non_tex_container_env = SimpleNamespace(
+    files={"cab": SimpleNamespace(externals=[])},
+    objects=[
+        reader("AssetBundle", 1, SimpleNamespace(m_Container=[
+            ("Assets/Art/Char_A.png", SimpleNamespace(asset=pptr(99))),
+        ])),
+        reader("Texture2D", 10, tex_a),
+    ],
+)
+# Nit 3: non-finite NaN/Inf in m_Rect must be rejected
+nan_rect_env = SimpleNamespace(
+    files={"cab": SimpleNamespace(externals=[])},
+    objects=[reader("Texture2D", 10, tex_a), reader("Sprite", 11, make_sprite("char_a", 10, r=(float("nan"), 0, 64, 64)))],
+)
 
 print(json.dumps({
     "pick_b": mod.process_loaded_env(multi_env, "job:multi-hit", "Assets/Art/char_b.png", out_dir),
@@ -240,6 +267,9 @@ print(json.dumps({
     "tight_res": mod.process_loaded_env(tight_mesh_env, "job:tight", "Assets/Art/char_b.png", out_dir),
     "sheet_res": mod.process_loaded_env(shared_sheet_env, "job:sheet", "Assets/Art/char_a.png", out_dir),
     "split_res": mod.process_loaded_env(split_env, "job:split", "Assets/Art/char_a.png", out_dir),
+    "foreign_spr_tex": mod.process_loaded_env(foreign_spr_tex_env, "job:fspr", "Assets/Art/char_a.png", out_dir),
+    "non_tex_cont": mod.process_loaded_env(non_tex_container_env, "job:nontex", "Assets/Art/char_a.png", out_dir),
+    "nan_rect": mod.process_loaded_env(nan_rect_env, "job:nanrect", "Assets/Art/char_a.png", out_dir),
 }))
 `);
 
@@ -267,6 +297,9 @@ print(json.dumps({
     expect(out.tight_res?.ok).toBe(true);
     expect(out.sheet_res?.errorCode).toBe("sprite_atlas");
     expect(out.split_res?.errorCode).toBe("split_alpha");
+    expect(out.foreign_spr_tex?.errorCode).toBe("asset_not_found");
+    expect(out.non_tex_cont?.errorCode).toBe("asset_not_found");
+    expect(out.nan_rect?.errorCode).toBe("sprite_atlas");
   });
 
   test("encodes 3 tiers deterministically with 64-hex dirs and per-variant hasAlpha", async () => {

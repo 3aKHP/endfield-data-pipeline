@@ -25,6 +25,7 @@ Commands:
              --reading-snapshot <sha256>    optional paired reading snapshot SHA-256
              --eligibility <file>           override config/artwork-eligibility.json
              --report <file>                write private internal build report (0600)
+             [--approve-removed <ids>]      comma-separated or repeatable approved removed artwork IDs
   verify   Verify manifest, index.gz, coverage, cross-file invariants, and new part ZIPs
              --dir <dir>                    artwork package directory to verify
   compact  Pure compaction from a baseline into fresh STORE ZIPs (same generation)
@@ -32,12 +33,13 @@ Commands:
              --parts-dirs <d1,d2>           comma-separated dirs to locate reused historical parts
              --out <dir>                    new output directory
              --revision <N>                 higher revision number (> baseline)
+             [--report <file>]              write private internal build report (0600)
   publish  Publish a verified artwork package (dry-run unless --execute)
              --dir <dir>                    artwork package directory
              [--execute]                    perform 3-stage release (draft -> prerelease -> regular)
              [--build-report <file>]        bound build report JSON (required with --execute)
-             [--acceptance <file>]          bound acceptance report JSON
-             [--require-acceptance]         require --acceptance when --execute is set
+             [--acceptance <file>]          bound acceptance report JSON (required with --execute)
+             [--require-acceptance]         require --acceptance on dry-run as well
              [--approve-removed <ids>]      comma-separated or repeatable approved removed artwork IDs
              [--revision <N>]               explicit revision for content_revision/compaction
              [--register-baseline]          required for the initial r1 release
@@ -221,11 +223,13 @@ export async function runArtworkCli(argv: readonly string[]): Promise<number> {
         const partsDirs = args.options["parts-dirs"]
           ? args.options["parts-dirs"].split(",").map((s) => s.trim()).filter(Boolean)
           : [baselineDir];
+        const reportPath = args.options.report;
         const packed = compactArtworkPackage({
           baselineDir,
           partSearchDirs: partsDirs,
           outDir,
           revision,
+          reportPath,
         });
         process.stdout.write(
           `${JSON.stringify(
@@ -235,6 +239,7 @@ export async function runArtworkCli(argv: readonly string[]): Promise<number> {
               generation: packed.manifest.generation,
               manifestSha256: packed.manifestSha256,
               newParts: packed.coverage.totals.newParts,
+              reportWritten: Boolean(reportPath),
             },
             null,
             2,

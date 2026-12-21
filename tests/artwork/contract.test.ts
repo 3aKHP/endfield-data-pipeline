@@ -261,4 +261,23 @@ describe("artwork contract: invariant & tamper rejection", () => {
       ArtworkContractError,
     );
   });
+
+  test("S6: enforces group-specific reference schemes and character subject/kind alignment", () => {
+    const g1 = loadFrozenGen("g1");
+
+    const badSnsRef = structuredClone(g1.index);
+    const sns = badSnsRef.artworks.find((a) => a.group === "sns")!;
+    sns.references = [{ scheme: "character_id", charId: "chr_0000_fixture", kind: "portrait" }];
+    expect(() => parseArtworkIndex(badSnsRef)).toThrow(/scheme "sns_node"/);
+
+    const badReadingRef = structuredClone(g1.index);
+    const reading = badReadingRef.artworks.find((a) => a.group === "reading")!;
+    reading.references = [{ scheme: "sns_node", scene: "s", at: "1", refIndex: 0, rawRef: "r" }];
+    expect(() => parseArtworkIndex(badReadingRef)).toThrow(/scheme "reading_tag"/);
+
+    const badCharRef = structuredClone(g1.index);
+    const ch = badCharRef.artworks.find((a) => a.group === "character" && a.kind === "portrait")!;
+    ch.references = [{ scheme: "character_id", charId: ch.subject!.charId!, kind: "potential" }];
+    expect(() => parseArtworkIndex(badCharRef)).toThrow(/must match subject\.charId/);
+  });
 });

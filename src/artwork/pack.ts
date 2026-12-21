@@ -50,6 +50,7 @@ import {
   type ArtworkVersions,
 } from "./contract.js";
 import { buildArtworkCoverage, diffArtworkIndexes, type ArtworkDiffReport } from "./gate.js";
+import { parseJsonNoDuplicateKeys } from "./strictJson.js";
 import { deterministicGzip } from "./syntheticImage.js";
 
 /** Default target part byte budgets per variant (`efdp-artwork/v1` §6.4). */
@@ -449,9 +450,15 @@ export function packArtworkRelease(options: PackArtworkOptions): PackedArtworkRe
   const manifestSha256 = sha256Hex(manifestBytes);
 
   // Full self-check via strict parsers before returning
-  const parsedManifest = parseArtworkManifest(JSON.parse(new TextDecoder().decode(manifestBytes)));
-  const parsedIndex = parseArtworkIndex(JSON.parse(new TextDecoder().decode(indexBytes)));
-  const parsedCoverage = parseArtworkCoverage(JSON.parse(new TextDecoder().decode(coverageBytes)));
+  const parsedManifest = parseArtworkManifest(
+    parseJsonNoDuplicateKeys(new TextDecoder().decode(manifestBytes), ARTWORK_FILES.manifest),
+  );
+  const parsedIndex = parseArtworkIndex(
+    parseJsonNoDuplicateKeys(new TextDecoder().decode(indexBytes), ARTWORK_FILES.index),
+  );
+  const parsedCoverage = parseArtworkCoverage(
+    parseJsonNoDuplicateKeys(new TextDecoder().decode(coverageBytes), ARTWORK_FILES.coverage),
+  );
   validateArtworkPackage(parsedManifest, parsedIndex, parsedCoverage);
 
   return {

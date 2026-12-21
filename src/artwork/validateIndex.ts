@@ -186,6 +186,42 @@ export function parseArtworkIndex(input: unknown): ArtworkIndex {
     if ((group === "sns" || group === "reading" || group === "character") && references.length === 0) {
       throw new ArtworkContractError(`${label}.references must be non-empty for group ${group}`);
     }
+    if (group === "character") {
+      if (!subject?.charId) {
+        throw new ArtworkContractError(`${label}.subject.charId is required for group character`);
+      }
+      if (kind !== "portrait" && kind !== "potential") {
+        throw new ArtworkContractError(`${label}.kind must be "portrait" or "potential" for group character`);
+      }
+      for (const ref of references) {
+        if (ref.scheme !== "character_id") {
+          throw new ArtworkContractError(
+            `${label}.references must use scheme "character_id" for group character (got ${ref.scheme})`,
+          );
+        }
+        if (ref.charId !== subject.charId || ref.kind !== kind) {
+          throw new ArtworkContractError(
+            `${label}.references character_id (${ref.charId}/${ref.kind}) must match subject.charId (${subject.charId}) and kind (${kind})`,
+          );
+        }
+      }
+    } else if (group === "sns") {
+      for (const ref of references) {
+        if (ref.scheme !== "sns_node") {
+          throw new ArtworkContractError(
+            `${label}.references must use scheme "sns_node" for group sns (got ${ref.scheme})`,
+          );
+        }
+      }
+    } else if (group === "reading") {
+      for (const ref of references) {
+        if (ref.scheme !== "reading_tag") {
+          throw new ArtworkContractError(
+            `${label}.references must use scheme "reading_tag" for group reading (got ${ref.scheme})`,
+          );
+        }
+      }
+    }
 
     const rawSource = asRecord(field(item, "source", label), `${label}.source`);
     const sourceAssetMd5 = nonEmptyString(rawSource, "sourceAssetMd5", `${label}.source`);

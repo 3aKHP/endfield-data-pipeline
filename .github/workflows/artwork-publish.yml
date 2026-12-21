@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       artifact_name:
-        description: "Workflow artifact name containing the artwork package and build-report.json"
+        description: "Workflow artifact name containing the artwork package, build-report.json, and acceptance.json"
         required: true
         type: string
       expected_manifest_sha256:
@@ -127,6 +127,9 @@ jobs:
           fi
           if [ -f ".artwork-candidate/acceptance.json" ]; then
             args+=(--acceptance ".artwork-candidate/acceptance.json")
+          elif [ "$EXEC" = "true" ]; then
+            echo "::error::acceptance.json is required in the artifact when execute=true."
+            exit 1
           fi
           if [ -n "$REV" ]; then args+=(--revision "$REV"); fi
           if [ "$REG_BASE" = "true" ]; then args+=(--register-baseline); fi
@@ -185,11 +188,18 @@ jobs:
             echo "::error::missing required .artwork-candidate/build-report.json for --execute."
             exit 1
           fi
-
-          args=(artwork publish --dir "$PKG_DIR" --execute --build-report ".artwork-candidate/build-report.json")
-          if [ -f ".artwork-candidate/acceptance.json" ]; then
-            args+=(--acceptance ".artwork-candidate/acceptance.json")
+          if [ ! -f ".artwork-candidate/acceptance.json" ]; then
+            echo "::error::missing required .artwork-candidate/acceptance.json for --execute."
+            exit 1
           fi
+
+          args=(
+            artwork publish
+            --dir "$PKG_DIR"
+            --execute
+            --build-report ".artwork-candidate/build-report.json"
+            --acceptance ".artwork-candidate/acceptance.json"
+          )
           if [ -n "$REV" ]; then args+=(--revision "$REV"); fi
           if [ "$REG_BASE" = "true" ]; then args+=(--register-baseline); fi
           if [ -n "$APPROVE_REMOVED" ]; then args+=(--approve-removed "$APPROVE_REMOVED"); fi

@@ -12,6 +12,8 @@ export interface PublishedArtworkRelease {
   isDraft: boolean;
   isPrerelease: boolean;
   isLatest?: boolean;
+  databaseId?: number | string;
+  url?: string;
   assets: Array<{ name: string; url: string; size?: number }>;
   manifest?: ArtworkManifest;
   manifestSha256?: string;
@@ -39,11 +41,19 @@ export interface GhCommandRunner {
   run: (args: string[]) => Promise<string>;
 }
 
-/** Whether a `gh` failure explicitly reports a missing release/tag (HTTP 404). */
+const GH_NOT_FOUND_PATTERNS = [
+  /\bHTTP 404\b/i,
+  /\brelease not found\b/i,
+  /\bNot Found \(HTTP 404\)/i,
+  /"status"\s*:\s*"404"/,
+  /Reference does not exist/i,
+] as const;
+
+/** Whether a `gh` failure explicitly reports a missing GitHub release or Git tag (HTTP 404). */
 export function isGhNotFound(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error);
   if (/command not found|executable file not found|ENOENT/i.test(msg)) return false;
-  return /not found|HTTP 404/i.test(msg);
+  return GH_NOT_FOUND_PATTERNS.some((re) => re.test(msg));
 }
 
 /** Exact CLI command to manually remove a leftover draft/prerelease and tag. */
@@ -67,21 +77,55 @@ export function describeArtworkLeftover(
   if (fresh === null) {
     return `no release or draft ${tag} is visible; nothing left behind`;
   }
+  const refSuffix =
+    fresh.databaseId !== undefined || fresh.url
+      ? ` (${[
+          fresh.databaseId !== undefined ? `id=${String(fresh.databaseId)}` : null,
+          fresh.url ?? null,
+        ]
+          .filter(Boolean)
+          .join(", ")})`
+      : "";
   const kind = fresh.isDraft ? "draft release" : fresh.isPrerelease ? "prerelease" : "regular release";
   if (createdDraft && fresh.isPrerelease) {
-    return `prerelease ${tag} is already exposed and was not deleted; inspect it and remove manually with "${remove}" before retrying`;
+    return `prerelease ${tag}${refSuffix} is already exposed and was not deleted; inspect it and remove manually with "${remove}" before retrying`;
   }
   if (!createdDraft && fresh.isDraft) {
-    return `draft ${tag} exists but ownership was not confirmed; remove manually with "${remove}"`;
+    return `draft ${tag}${refSuffix} exists but ownership was not confirmed; remove manually with "${remove}"`;
   }
-  return `${kind} ${tag} stays untouched; only a draft confirmed to belong to this run is auto-deleted`;
+  return `${kind} ${tag}${refSuffix} stays untouched; only a draft confirmed to belong to this run is auto-deleted`;
 }
 
 interface RawReleaseItem {
-  tag_name: string;
-  draft: boolean;
-  prerelease: boolean;
-  assets?: Array<{ name: string; browser_download_url: string; size?: number }>;
+  id?: unknown;
+  html_url?: unknown;
+  tag_name?: unknown;
+  draft?: unknown;
+  prerelease?: unknown;
+  assets?: unknown;
+}
+
+function parseReleaseAssets(raw: unknown, label: string, urlKey: "url" | "browser_download_url"): Array<{ name: string; url: string; size?: number }> {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw new Error(`${label} assets field must be an array`);
+  }
+  return raw.map((item, idx) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error(`${label} assets[${idx}] must be an object`);
+    }
+    const rec = item as Record<string, unknown>;
+    const name = rec.name;
+    const url = rec[urlKey];
+    if (typeof name !== "string" || typeof url !== "string") {
+      throw new Error(`${label} assets[${idx}] missing string name or ${urlKey}`);
+    }
+    const size = rec.size;
+    if (size !== undefined && (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0)) {
+      throw new Error(`${label} assets[${idx}] has invalid size`);
+    }
+    return { name, url, size };
+  });
 }
 
 /** Default `ArtworkPublishDeps` backed by `gh` CLI and anonymous HTTPS downloads. */
@@ -97,25 +141,32 @@ export function defaultArtworkPublishDeps(
         "--slurp",
         `repos/${repo}/releases?per_page=100`,
       ]);
-      const raw = JSON.parse(out) as RawReleaseItem[][] | RawReleaseItem[];
-      const pages = Array.isArray(raw)
-        ? raw.flatMap((page) => (Array.isArray(page) ? page : [page]))
-        : [];
+      const raw: unknown = JSON.parse(out);
+      if (!Array.isArray(raw)) {
+        throw new Error("gh api releases response must be a JSON array");
+      }
+      const pages = raw.flatMap((page) => (Array.isArray(page) ? page : [page])) as RawReleaseItem[];
       const results: PublishedArtworkRelease[] = [];
       for (const r of pages) {
+        if (!r || typeof r !== "object" || Array.isArray(r) || typeof r.tag_name !== "string") {
+          continue;
+        }
         const parsed = parseArtworkTag(r.tag_name);
         if (!parsed) continue;
+        if (typeof r.draft !== "boolean" || typeof r.prerelease !== "boolean") {
+          throw new Error(
+            `gh api release ${r.tag_name} returned non-boolean draft/prerelease flags`,
+          );
+        }
         results.push({
           tag: r.tag_name,
           res: parsed.res,
           revision: parsed.revision,
-          isDraft: Boolean(r.draft),
-          isPrerelease: Boolean(r.prerelease),
-          assets: (r.assets ?? []).map((a) => ({
-            name: a.name,
-            url: a.browser_download_url,
-            size: a.size,
-          })),
+          isDraft: r.draft,
+          isPrerelease: r.prerelease,
+          databaseId: typeof r.id === "number" || typeof r.id === "string" ? r.id : undefined,
+          url: typeof r.html_url === "string" ? r.html_url : undefined,
+          assets: parseReleaseAssets(r.assets, `release ${r.tag_name}`, "browser_download_url"),
         });
       }
       return results;
@@ -167,30 +218,42 @@ export function defaultArtworkPublishDeps(
         throw err;
       }
     },
-    async fetchRelease(repo, tag) {
+    async fetchRelease(repo, requestedTag) {
       let out: string;
       try {
         out = await gh.run([
           "release",
           "view",
-          tag,
+          requestedTag,
           "--repo",
           repo,
           "--json",
-          "tagName,isDraft,isPrerelease,assets",
+          "tagName,isDraft,isPrerelease,assets,databaseId,url",
         ]);
       } catch (err) {
         if (isGhNotFound(err)) return null;
         throw err;
       }
-      const j = JSON.parse(out) as {
-        tagName: string;
-        isDraft: boolean;
-        isPrerelease: boolean;
-        assets?: Array<{ name: string; url: string; size?: number }>;
-      };
+      const parsedJson: unknown = JSON.parse(out);
+      if (!parsedJson || typeof parsedJson !== "object" || Array.isArray(parsedJson)) {
+        throw new Error(`gh release view ${requestedTag} returned non-object JSON`);
+      }
+      const j = parsedJson as Record<string, unknown>;
+      if (typeof j.tagName !== "string" || j.tagName !== requestedTag) {
+        throw new Error(
+          `gh release view tag mismatch: requested ${requestedTag}, got ${String(j.tagName)}`,
+        );
+      }
+      if (typeof j.isDraft !== "boolean" || typeof j.isPrerelease !== "boolean") {
+        throw new Error(
+          `gh release view ${requestedTag} missing strict boolean isDraft/isPrerelease flags`,
+        );
+      }
       const parsed = parseArtworkTag(j.tagName);
-      if (!parsed) return null;
+      if (!parsed) {
+        throw new Error(`gh release view returned non-artwork tag ${j.tagName}`);
+      }
+      const assets = parseReleaseAssets(j.assets, `release ${j.tagName}`, "url");
 
       let isLatest = false;
       if (!j.isDraft && !j.isPrerelease) {
@@ -209,10 +272,15 @@ export function defaultArtworkPublishDeps(
         tag: j.tagName,
         res: parsed.res,
         revision: parsed.revision,
-        isDraft: Boolean(j.isDraft),
-        isPrerelease: Boolean(j.isPrerelease),
+        isDraft: j.isDraft,
+        isPrerelease: j.isPrerelease,
         isLatest,
-        assets: j.assets ?? [],
+        databaseId:
+          typeof j.databaseId === "number" || typeof j.databaseId === "string"
+            ? j.databaseId
+            : undefined,
+        url: typeof j.url === "string" ? j.url : undefined,
+        assets,
       };
     },
   };

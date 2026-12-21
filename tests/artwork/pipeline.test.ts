@@ -50,16 +50,9 @@ function makeMemoryAssetIndex(entries: ReadonlyArray<[string, string]>): Artwork
 }
 
 const TEST_ENCODER: ArtworkEncoderMeta = {
-  adapter: "efdp-tex-adapter/1",
-  runtime: "linux-x64",
-  unitypy: "1.25.3",
-  texture2ddecoder: "1.0.6",
-  pillow: "12.3.0",
-  libwebp: "1.6.0",
-  colorSpace: "sRGB",
-  stripMetadata: true,
-  resample: "lanczos",
-  rounding: "round-half-to-even",
+  adapter: "efdp-tex-adapter/1", runtime: "linux-x64",
+  unitypy: "1.25.3", texture2ddecoder: "1.0.6", pillow: "12.3.0", libwebp: "1.6.0",
+  colorSpace: "sRGB", stripMetadata: true, resample: "lanczos", rounding: "round-half-to-even",
   variants: {
     preview: { maxEdge: 256, format: "webp", quality: 85, method: 4, alphaQuality: 100 },
     large: { maxEdge: 1024, format: "webp", quality: 85, method: 4, alphaQuality: 100 },
@@ -68,37 +61,21 @@ const TEST_ENCODER: ArtworkEncoderMeta = {
 };
 
 const TEST_IDX_DIGESTS = {
-  "42A8FCA6": sha256Hex("t"),
-  D6E622F7: sha256Hex("p"),
-  "1CDDBF1F": sha256Hex("m"),
-  "7064D8E2": sha256Hex("b"),
-  "0CE8FA57": sha256Hex("i"),
+  "42A8FCA6": sha256Hex("t"), D6E622F7: sha256Hex("p"),
+  "1CDDBF1F": sha256Hex("m"), "7064D8E2": sha256Hex("b"), "0CE8FA57": sha256Hex("i"),
 };
 
 const TEST_PAIRING: ArtworkReadingPairing = {
-  readingSchema: "efdp-reading/v1",
-  readingRules: 2,
-  readingSnapshot: sha256Hex("rsnap"),
-  matchedIndexGroups: Object.keys(TEST_IDX_DIGESTS),
-  indexDigests: TEST_IDX_DIGESTS,
+  readingSchema: "efdp-reading/v1", readingRules: 2, readingSnapshot: sha256Hex("rsnap"),
+  matchedIndexGroups: Object.keys(TEST_IDX_DIGESTS), indexDigests: TEST_IDX_DIGESTS,
 };
 
-function makeElig(
-  releasedCharacters: string[],
-  excludedCharacterIds: string[] = [],
-  excludedPosterFiles: string[] = [],
-) {
+function makeElig(releasedCharacters: string[], excludedCharacterIds: string[] = [], excludedPosterFiles: string[] = []) {
   return parseEligibilityConfig(
-    new TextEncoder().encode(
-      JSON.stringify({
-        schema: "efdp-artwork-eligibility/v1",
-        rulesVersion: 1,
-        region: "CN",
-        releasedCharacters,
-        excludedCharacterIds,
-        excludedPosterFiles,
-      }),
-    ),
+    new TextEncoder().encode(JSON.stringify({
+      schema: "efdp-artwork-eligibility/v1", rulesVersion: 1, region: "CN",
+      releasedCharacters, excludedCharacterIds, excludedPosterFiles,
+    })),
   );
 }
 
@@ -246,6 +223,21 @@ describe("artwork plan: 3 groups + eligibility + sequences + fm// dual", () => {
       "chr_0088_posteronly",
       "unexplained_banner.png",
     ]);
+
+    // B6: Ambiguous poster filename matching both exact locked charId AND suffix-parsed released charId
+    const ambPlan = buildArtworkPlan({
+      characterTable: { chr_0001_foo: { name: { id: "k_foo" } } },
+      i18nCN: { k_foo: "福" }, i18nEN: {}, snsDialogTable: {}, richContentTable: {},
+      assetIndex: makeMemoryAssetIndex([
+        [`${P.portrait}chr_0001_foo.png`, "main/111111111111111111111111.ab"],
+        [`${P.portrait}chr_0001_foo_pic_1.png`, "main/bbbbbbbbbbbbbbbbbbbbbbbb.ab"],
+        [`${P.poster}chr_0001_foo_pic_1.png`, "main/222222222222222222222222.ab"],
+      ]),
+      eligibility: elig,
+      isBundleLocked: (b) => b === "main/bbbbbbbbbbbbbbbbbbbbbbbb.ab",
+    });
+    expect(ambPlan.unknownEligibility).toBeGreaterThan(0);
+    expect(ambPlan.artworks.map((a) => a.id)).toEqual(["art:character:portrait:chr_0001_foo"]);
   });
 
   test("EFDP-S9: rejects conflicting asset paths, incomplete fm// pairs, and invalid frameCount", () => {
