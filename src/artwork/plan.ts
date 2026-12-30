@@ -129,6 +129,70 @@ function registerOrMergeArtwork(
   existing.references.push(...candidate.references);
 }
 
+export function collectUnclassifiedCharacterBundles(
+  inputs: Pick<ArtworkPlanInputs, "characterTable" | "assetIndex" | "eligibility">,
+): string[] {
+  const portraitFiles = inputs.assetIndex.listByPrefix(ARTWORK_ASSET_PREFIXES.portrait);
+  const posterFiles = inputs.assetIndex.listByPrefix(ARTWORK_ASSET_PREFIXES.poster);
+  const excludedPostersLower = new Set(
+    [...inputs.eligibility.excludedPosterFiles].map((f) => f.toLowerCase()),
+  );
+  const knownCharIds = new Set<string>([
+    ...entriesOf(inputs.characterTable).map(([k]) => k),
+    ...inputs.eligibility.releasedCharacters,
+  ]);
+  const portraitByChar = new Map<string, string>();
+  for (const item of portraitFiles) {
+    const cid = fileStem(item.assetPath);
+    portraitByChar.set(cid, item.bundleFile);
+    knownCharIds.add(cid);
+  }
+  const knownForPosters = new Set(knownCharIds);
+  for (const item of posterFiles) {
+    const baseName = item.assetPath.split("/").at(-1) ?? "";
+    if (
+      inputs.eligibility.excludedPosterFiles.has(baseName) ||
+      excludedPostersLower.has(baseName.toLowerCase())
+    ) {
+      continue;
+    }
+    const prelim = extractPosterCharAndStem(baseName, knownForPosters);
+    if (prelim) knownForPosters.add(prelim.charId);
+  }
+  const postersByChar = new Map<string, string[]>();
+  for (const item of posterFiles) {
+    const baseName = item.assetPath.split("/").at(-1) ?? "";
+    if (
+      inputs.eligibility.excludedPosterFiles.has(baseName) ||
+      excludedPostersLower.has(baseName.toLowerCase())
+    ) {
+      continue;
+    }
+    const parsed = extractPosterCharAndStem(baseName, knownForPosters);
+    if (!parsed) continue;
+    knownCharIds.add(parsed.charId);
+    const list = postersByChar.get(parsed.charId) ?? [];
+    list.push(item.bundleFile);
+    postersByChar.set(parsed.charId, list);
+  }
+
+  const bundles = new Set<string>();
+  for (const charId of [...knownCharIds].sort(compareCodeUnits)) {
+    if (
+      inputs.eligibility.excludedCharacterIds.has(charId) ||
+      inputs.eligibility.releasedCharacters.has(charId)
+    ) {
+      continue;
+    }
+    const portrait = portraitByChar.get(charId);
+    if (portrait) bundles.add(portrait);
+    for (const poster of postersByChar.get(charId) ?? []) {
+      bundles.add(poster);
+    }
+  }
+  return [...bundles].sort(compareCodeUnits);
+}
+
 /**
  * Build the complete deterministic artwork plan across `character`, `sns`,
  * and `reading` groups without decoding any textures yet.
@@ -223,8 +287,11 @@ export function buildArtworkPlan(inputs: ArtworkPlanInputs): ArtworkPlan {
       ...(portrait ? [portrait.bundleFile] : []),
       ...posters.map((p) => p.bundleFile),
     ];
+    const needsLockProbe =
+      !inputs.eligibility.excludedCharacterIds.has(charId) &&
+      !inputs.eligibility.releasedCharacters.has(charId);
     const allAssetsLocked =
-      assetBundles.length > 0 && assetBundles.every((bundle) => isLocked(bundle));
+      needsLockProbe && assetBundles.length > 0 && assetBundles.every((bundle) => isLocked(bundle));
     const status = classifyCharacterEligibility(inputs.eligibility, charId, allAssetsLocked);
 
     if (status === "excluded_placeholder") continue;

@@ -1,0 +1,542 @@
+name: Artwork Pipeline
+
+# Automated CDN incremental artwork pipeline (`efdp-artwork/v1`).
+# Mirrors `reading-pipeline.yml` while keeping an independent concurrency group,
+# tag series (`artwork-*`), and failure domain so a new un-allowlisted character
+# (exit 2) never blocks text snapshots.
+#
+# Triggers:
+#   - `workflow_run` right after `Reading Pipeline` finishes successfully on `main`
+#     (minimizes reading/artwork `conflict` window to a few minutes).
+#   - `schedule` every 6 hours (offset 30m from `reading-pipeline.yml`) as an
+#     independent fallback.
+#   - `workflow_dispatch` for manual dry-runs, confirmed same-version revisions,
+#     cold-start baseline registration, or approved removals.
+on:
+  workflow_run:
+    workflows: ["Reading Pipeline"]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, gate, and upload reports without publishing"
+        type: boolean
+        default: true
+      register_baseline:
+        description: "Allow the first publication when no artwork release exists"
+        type: boolean
+        default: false
+      revision:
+        description: "Higher revision for a confirmed same-version content_revision"
+        type: string
+        default: ""
+      approve_removed:
+        description: "Comma-separated approved removed artwork IDs (leave empty unless reviewed)"
+        type: string
+        default: ""
+      mcp_ref:
+        description: "Dry-run only: alternate EndField-MCP 40-hex commit SHA; MUST be empty when dry_run is false"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: efdp-artwork-pipeline
+  cancel-in-progress: false
+
+env:
+  EFDP_REPO: ${{ github.repository }}
+  # Default reviewed EndField-MCP commit carrying `bun run accept:artwork`.
+  # Overridable via Repository Variable `ARTWORK_MCP_REF` (same trust boundary
+  # as `READING_MCP_REF` and akdp's `PRTS_DATA_COMPILER_REF`).
+  ARTWORK_MCP_REF: "d8bdea80d52dd560bb8a51ed79cf5d783668b6e4"
+
+jobs:
+  build:
+    name: Check and build artwork
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    timeout-minutes: 90
+    outputs:
+      status: ${{ steps.artwork.outputs.status }}
+      baseline_tag: ${{ steps.artwork.outputs.baseline_tag }}
+      baseline_manifest_sha256: ${{ steps.artwork.outputs.baseline_manifest_sha256 }}
+      candidate_tag: ${{ steps.artwork.outputs.candidate_tag }}
+      candidate_manifest_sha256: ${{ steps.artwork.outputs.candidate_manifest_sha256 }}
+      reading_tag: ${{ steps.artwork.outputs.reading_tag }}
+    steps:
+      - name: Check the EndField-MCP gate ref
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN_RAW: ${{ github.event.inputs.dry_run }}
+          VAR_MCP_REF: ${{ vars.ARTWORK_MCP_REF }}
+          DEFAULT_MCP_REF: ${{ env.ARTWORK_MCP_REF }}
+          MCP_REF: ${{ inputs.mcp_ref }}
+        run: |
+          set -euo pipefail
+          trusted_ref="${VAR_MCP_REF:-${DEFAULT_MCP_REF:-}}"
+          if [ -z "$trusted_ref" ] || [[ "$trusted_ref" == "0000000000000000000000000000000000000000" ]]; then
+            echo "::error::No EndField-MCP artwork gate ref. Set Repository Variable ARTWORK_MCP_REF or workflow default to a reviewed 40-hex commit SHA."
+            exit 1
+          fi
+          if [[ "$trusted_ref" == *$'\n'* || "$trusted_ref" == *$'\r'* || ! "$trusted_ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Trusted ARTWORK_MCP_REF must be a single-line lowercase 40-hex commit SHA."
+            exit 1
+          fi
+          if { [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_run" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DRY_RUN_RAW" = "false" ]; }; } && [ -n "$MCP_REF" ]; then
+            echo "::error::mcp_ref override is only permitted when dry_run is true; production publish must use trusted ARTWORK_MCP_REF."
+            exit 1
+          fi
+          ref="${MCP_REF:-$trusted_ref}"
+          if [[ "$ref" == *$'\n'* || "$ref" == *$'\r'* || ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The EndField-MCP gate ref must be a single-line lowercase 40-hex commit SHA."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      - run: bun install --frozen-lockfile
+
+      - name: Sync controlled Python tex-adapter environment
+        working-directory: tools/tex-adapter
+        run: |
+          uv sync --frozen --python 3.11
+          uv run --frozen python check_env.py
+
+      - run: bun test tests/artwork/
+
+      - name: Place bundle parameters in a private temporary file
+        env:
+          EFDP_BUNDLE: ${{ secrets.EFDP_BUNDLE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$(mktemp -d "$RUNNER_TEMP/efdp-bundle.XXXXXXXX")"
+          printf '%s\n' "$EFDP_BUNDLE" > "$dir/bundle.env"
+          echo "EF_BUNDLE_FILE=$dir/bundle.env" >> "$GITHUB_ENV"
+
+      - name: Check upstream and build incremental artwork candidate
+        id: artwork
+        env:
+          EFDP_VFS_KEY: ${{ secrets.EFDP_VFS_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REVISION: ${{ inputs.revision }}
+          APPROVE_REMOVED: ${{ inputs.approve_removed }}
+        run: |
+          set -euo pipefail
+          args=(
+            --out "$RUNNER_TEMP/artwork"
+            --report "$RUNNER_TEMP/run.json"
+            --build-report "$RUNNER_TEMP/build-report.json"
+          )
+          if [ -n "$REVISION" ]; then
+            if [[ "$REVISION" == *$'\n'* || "$REVISION" == *$'\r'* || ! "$REVISION" =~ ^[1-9][0-9]*$ ]] || [ "${#REVISION}" -gt 16 ] || (( 10#$REVISION > 9007199254740991 )); then
+              echo "::error::revision must be a positive safe integer."
+              exit 1
+            fi
+            args+=("--revision=$REVISION")
+          fi
+          if [ -n "$APPROVE_REMOVED" ]; then
+            if [[ "$APPROVE_REMOVED" == *$'\n'* || "$APPROVE_REMOVED" == *$'\r'* || ! "$APPROVE_REMOVED" =~ ^art:[a-z0-9_.:-]+(,[[:space:]]*art:[a-z0-9_.:-]+)*$ ]]; then
+              echo "::error::approve_removed must be a single-line comma-separated list of artwork IDs (art:...)."
+              exit 1
+            fi
+            args+=("--approve-removed=$APPROVE_REMOVED")
+          fi
+          status=0
+          bun run efdp artwork run "${args[@]}" || status=$?
+          if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then exit "$status"; fi
+          bun -e '
+          const r = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+          const out = [
+            `status=${r.status ?? ""}`,
+            `baseline_tag=${r.build?.baselineTag ?? r.check?.baseline?.tag ?? ""}`,
+            `baseline_manifest_sha256=${r.build?.baselineManifestSha256 ?? r.check?.baseline?.manifestSha256 ?? ""}`,
+            `candidate_tag=${r.build?.tag ?? ""}`,
+            `candidate_manifest_sha256=${r.build?.manifestSha256 ?? ""}`,
+            `reading_tag=${r.readingPairingTarget?.tag ?? ""}`,
+          ].join("\n") + "\n";
+          require("node:fs").appendFileSync(process.env.GITHUB_OUTPUT, out);
+          ' "$RUNNER_TEMP/run.json"
+          exit "$status"
+
+      - name: Collect reports
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/reports"
+          for f in run.json build-report.json; do
+            if [ -f "$RUNNER_TEMP/$f" ]; then
+              cp "$RUNNER_TEMP/$f" "$RUNNER_TEMP/reports/"
+            fi
+          done
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: artwork-reports
+          path: ${{ runner.temp }}/reports
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Keep candidate and build report for gate & publish
+        if: steps.artwork.outputs.status == 'built'
+        uses: actions/upload-artifact@v7
+        with:
+          name: artwork-candidate
+          path: |
+            ${{ runner.temp }}/artwork
+            ${{ runner.temp }}/build-report.json
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Remove bundle parameter file
+        if: always()
+        run: |
+          if [ -n "${EF_BUNDLE_FILE:-}" ]; then
+            rm -rf "$(dirname "$EF_BUNDLE_FILE")"
+          fi
+
+  gate:
+    name: Consumer artwork gate
+    needs: build
+    if: needs.build.outputs.status == 'built'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      mcp_ref: ${{ steps.verify_ref.outputs.mcp_ref }}
+    steps:
+      - name: Check the EndField-MCP gate ref
+        id: gate_ref
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN_RAW: ${{ github.event.inputs.dry_run }}
+          VAR_MCP_REF: ${{ vars.ARTWORK_MCP_REF }}
+          DEFAULT_MCP_REF: ${{ env.ARTWORK_MCP_REF }}
+          MCP_REF: ${{ inputs.mcp_ref }}
+        run: |
+          set -euo pipefail
+          trusted_ref="${VAR_MCP_REF:-${DEFAULT_MCP_REF:-}}"
+          if [ -z "$trusted_ref" ] || [[ "$trusted_ref" == "0000000000000000000000000000000000000000" ]]; then
+            echo "::error::No EndField-MCP artwork gate ref."
+            exit 1
+          fi
+          if [[ "$trusted_ref" == *$'\n'* || "$trusted_ref" == *$'\r'* || ! "$trusted_ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Trusted ARTWORK_MCP_REF must be a single-line lowercase 40-hex commit SHA."
+            exit 1
+          fi
+          if { [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_run" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DRY_RUN_RAW" = "false" ]; }; } && [ -n "$MCP_REF" ]; then
+            echo "::error::mcp_ref override is only permitted when dry_run is true."
+            exit 1
+          fi
+          ref="${MCP_REF:-$trusted_ref}"
+          if [[ "$ref" == *$'\n'* || "$ref" == *$'\r'* || ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The EndField-MCP gate ref must be a single-line lowercase 40-hex commit SHA."
+            exit 1
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: 3aKHP/EndField-MCP
+          ref: ${{ steps.gate_ref.outputs.ref }}
+          persist-credentials: false
+
+      - name: Confirm checked-out EndField-MCP commit SHA
+        id: verify_ref
+        env:
+          EXPECTED_REF: ${{ steps.gate_ref.outputs.ref }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          test "$actual" = "$EXPECTED_REF"
+          echo "mcp_ref=$actual" >> "$GITHUB_OUTPUT"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - run: cd ts && bun install --frozen-lockfile
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: artwork-candidate
+          path: ${{ runner.temp }}/candidate
+
+      - name: Download baseline metadata, reused historical parts, and paired reading DB
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASELINE_TAG: ${{ needs.build.outputs.baseline_tag }}
+          BASELINE_MANIFEST_SHA256: ${{ needs.build.outputs.baseline_manifest_sha256 }}
+          CANDIDATE_TAG: ${{ needs.build.outputs.candidate_tag }}
+          READING_TAG: ${{ needs.build.outputs.reading_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/hist-parts"
+          if [ -n "$BASELINE_TAG" ]; then
+            mkdir -p "$RUNNER_TEMP/baseline-pkg"
+            gh release download "$BASELINE_TAG" \
+              --repo "$EFDP_REPO" \
+              -p "artwork.manifest.json" \
+              -p "artwork.index.json.gz" \
+              -p "artwork.coverage.json" \
+              --dir "$RUNNER_TEMP/baseline-pkg"
+            got_sha="$(sha256sum "$RUNNER_TEMP/baseline-pkg/artwork.manifest.json" | awk '{print $1}')"
+            test "$got_sha" = "$BASELINE_MANIFEST_SHA256"
+          fi
+
+          # Download non-original historical parts referenced by candidate (and baseline if present)
+          bun -e '
+          const fs = require("node:fs");
+          const needed = new Map();
+          for (const p of process.argv.slice(1)) {
+            if (!p || !fs.existsSync(p)) continue;
+            const m = JSON.parse(fs.readFileSync(p, "utf8"));
+            for (const part of m.parts ?? []) {
+              if (part.variant === "original") continue;
+              if (part.releaseTag === process.env.CANDIDATE_TAG) continue;
+              const set = needed.get(part.releaseTag) ?? new Set();
+              set.add(part.asset);
+              needed.set(part.releaseTag, set);
+            }
+          }
+          for (const [tag, assets] of needed) {
+            for (const asset of assets) {
+              console.log(`${tag}\t${asset}`);
+            }
+          }
+          ' "$RUNNER_TEMP/candidate/artwork/artwork.manifest.json" "$RUNNER_TEMP/baseline-pkg/artwork.manifest.json" \
+            > "$RUNNER_TEMP/hist-part-list.tsv"
+
+          while IFS=$'\t' read -r tag asset; do
+            [ -n "$tag" ] || continue
+            if [ ! -f "$RUNNER_TEMP/hist-parts/$asset" ]; then
+              gh release download "$tag" --repo "$EFDP_REPO" -p "$asset" --dir "$RUNNER_TEMP/hist-parts"
+            fi
+          done < "$RUNNER_TEMP/hist-part-list.tsv"
+
+          if [ -n "$READING_TAG" ]; then
+            mkdir -p "$RUNNER_TEMP/reading-pkg"
+            gh release download "$READING_TAG" \
+              --repo "$EFDP_REPO" \
+              -p "endfield.sqlite.manifest.json" \
+              -p "endfield.sqlite.gz" \
+              --dir "$RUNNER_TEMP/reading-pkg"
+            gunzip -c "$RUNNER_TEMP/reading-pkg/endfield.sqlite.gz" > "$RUNNER_TEMP/reading.sqlite"
+            bun -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const sha = (p) => crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+            if (sha(process.argv[2]) !== m.gzip?.sha256) throw new Error("reading gzip SHA-256 mismatch");
+            if (sha(process.argv[3]) !== m.database?.sha256) throw new Error("reading database SHA-256 mismatch");
+            ' "$RUNNER_TEMP/reading-pkg/endfield.sqlite.manifest.json" \
+              "$RUNNER_TEMP/reading-pkg/endfield.sqlite.gz" \
+              "$RUNNER_TEMP/reading.sqlite"
+          fi
+
+      - name: Run consumer artwork acceptance gate
+        env:
+          BASELINE_TAG: ${{ needs.build.outputs.baseline_tag }}
+          BASELINE_MANIFEST_SHA256: ${{ needs.build.outputs.baseline_manifest_sha256 }}
+          READING_TAG: ${{ needs.build.outputs.reading_tag }}
+        run: |
+          set -euo pipefail
+          cd ts
+          args=(
+            "$RUNNER_TEMP/candidate/artwork"
+            --parts-dir "$RUNNER_TEMP/hist-parts"
+            --out "$RUNNER_TEMP/acceptance.json"
+          )
+          if [ -n "$BASELINE_TAG" ]; then
+            args+=(
+              --baseline-dir "$RUNNER_TEMP/baseline-pkg"
+              --baseline-tag "$BASELINE_TAG"
+              --baseline-manifest-sha256 "$BASELINE_MANIFEST_SHA256"
+            )
+          else
+            args+=(--no-baseline)
+          fi
+          if [ -n "$READING_TAG" ] && [ -f "$RUNNER_TEMP/reading.sqlite" ]; then
+            args+=(--reading-db "$RUNNER_TEMP/reading.sqlite")
+          fi
+          bun run accept:artwork -- "${args[@]}"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: artwork-acceptance
+          path: ${{ runner.temp }}/acceptance.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - uses: actions/checkout@v7
+        with:
+          path: _efdp
+          persist-credentials: false
+
+      - name: Run read-only producer artwork publish gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTER: ${{ inputs.register_baseline }}
+          REVISION: ${{ inputs.revision }}
+          APPROVE_REMOVED: ${{ inputs.approve_removed }}
+        run: |
+          set -euo pipefail
+          cd _efdp
+          bun install --frozen-lockfile
+          args=(
+            artwork publish
+            --dir "$RUNNER_TEMP/candidate/artwork"
+            --build-report "$RUNNER_TEMP/candidate/build-report.json"
+            --acceptance "$RUNNER_TEMP/acceptance.json"
+            --require-acceptance
+          )
+          if [ "$REGISTER" = "true" ]; then args+=(--register-baseline); fi
+          if [ -n "$REVISION" ]; then
+            if [[ "$REVISION" == *$'\n'* || "$REVISION" == *$'\r'* || ! "$REVISION" =~ ^[1-9][0-9]*$ ]] || [ "${#REVISION}" -gt 16 ] || (( 10#$REVISION > 9007199254740991 )); then
+              echo "::error::revision must be a positive safe integer."
+              exit 1
+            fi
+            args+=("--revision=$REVISION")
+          fi
+          if [ -n "$APPROVE_REMOVED" ]; then
+            if [[ "$APPROVE_REMOVED" == *$'\n'* || "$APPROVE_REMOVED" == *$'\r'* || ! "$APPROVE_REMOVED" =~ ^art:[a-z0-9_.:-]+(,[[:space:]]*art:[a-z0-9_.:-]+)*$ ]]; then
+              echo "::error::approve_removed must be a single-line comma-separated list of artwork IDs."
+              exit 1
+            fi
+            args+=("--approve-removed=$APPROVE_REMOVED")
+          fi
+          bun run src/cli.ts "${args[@]}"
+
+  publish:
+    name: Publish artwork
+    needs: [build, gate]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      needs.build.result == 'success' &&
+      needs.build.outputs.status == 'built' &&
+      needs.gate.result == 'success' &&
+      (((github.event_name == 'schedule' || github.event_name == 'workflow_run') &&
+        needs.build.outputs.baseline_tag != '') ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.event.inputs.dry_run == 'false' &&
+       inputs.dry_run == false &&
+       github.event.inputs.mcp_ref == '' &&
+       inputs.mcp_ref == ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Verify publish authorization
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DRY_RUN_RAW: ${{ github.event.inputs.dry_run }}
+          MCP_REF_RAW: ${{ github.event.inputs.mcp_ref }}
+          VAR_MCP_REF: ${{ vars.ARTWORK_MCP_REF }}
+          DEFAULT_MCP_REF: ${{ env.ARTWORK_MCP_REF }}
+          GATE_MCP_REF: ${{ needs.gate.outputs.mcp_ref }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          BUILD_STATUS: ${{ needs.build.outputs.status }}
+          BASELINE_TAG: ${{ needs.build.outputs.baseline_tag }}
+          GATE_RESULT: ${{ needs.gate.result }}
+          REGISTER: ${{ inputs.register_baseline }}
+          REVISION: ${{ inputs.revision }}
+          APPROVE_REMOVED: ${{ inputs.approve_removed }}
+        run: |
+          set -euo pipefail
+          test "$REF" = "refs/heads/main"
+          test "$BUILD_RESULT" = "success"
+          test "$BUILD_STATUS" = "built"
+          test "$GATE_RESULT" = "success"
+          trusted_ref="${VAR_MCP_REF:-${DEFAULT_MCP_REF:-}}"
+          if [ -z "$trusted_ref" ] || [[ "$trusted_ref" == "0000000000000000000000000000000000000000" ]] || [[ "$trusted_ref" == *$'\n'* || "$trusted_ref" == *$'\r'* || ! "$trusted_ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Trusted ARTWORK_MCP_REF must be a single-line lowercase 40-hex commit SHA."
+            exit 1
+          fi
+          test "$GATE_MCP_REF" = "$trusted_ref"
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_run" ]; then
+            test -n "$BASELINE_TAG"
+            test -z "$MCP_REF_RAW"
+            test -z "$REVISION"
+            test -z "$APPROVE_REMOVED"
+            test "$REGISTER" != "true"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            test "$DRY_RUN_RAW" = "false"
+            test -z "$MCP_REF_RAW"
+          else
+            echo "::error::Unexpected event for publish: $EVENT_NAME"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - run: bun install --frozen-lockfile
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: artwork-candidate
+          path: ${{ runner.temp }}/candidate
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: artwork-acceptance
+          path: ${{ runner.temp }}/acceptance
+
+      - name: Publish verified artwork release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTER: ${{ inputs.register_baseline }}
+          REVISION: ${{ inputs.revision }}
+          APPROVE_REMOVED: ${{ inputs.approve_removed }}
+        run: |
+          set -euo pipefail
+          args=(
+            artwork publish
+            --dir "$RUNNER_TEMP/candidate/artwork"
+            --build-report "$RUNNER_TEMP/candidate/build-report.json"
+            --acceptance "$RUNNER_TEMP/acceptance/acceptance.json"
+            --execute
+          )
+          if [ "$REGISTER" = "true" ]; then args+=(--register-baseline); fi
+          if [ -n "$REVISION" ]; then
+            if [[ "$REVISION" == *$'\n'* || "$REVISION" == *$'\r'* || ! "$REVISION" =~ ^[1-9][0-9]*$ ]] || [ "${#REVISION}" -gt 16 ] || (( 10#$REVISION > 9007199254740991 )); then
+              echo "::error::revision must be a positive safe integer."
+              exit 1
+            fi
+            args+=("--revision=$REVISION")
+          fi
+          if [ -n "$APPROVE_REMOVED" ]; then
+            if [[ "$APPROVE_REMOVED" == *$'\n'* || "$APPROVE_REMOVED" == *$'\r'* || ! "$APPROVE_REMOVED" =~ ^art:[a-z0-9_.:-]+(,[[:space:]]*art:[a-z0-9_.:-]+)*$ ]]; then
+              echo "::error::approve_removed must be a single-line comma-separated list of artwork IDs."
+              exit 1
+            fi
+            args+=("--approve-removed=$APPROVE_REMOVED")
+          fi
+          bun run src/cli.ts "${args[@]}"

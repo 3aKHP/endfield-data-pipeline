@@ -42,6 +42,8 @@ export interface BuildArtworkReport {
   skippedSummary: PackedArtworkRelease["coverage"]["skippedSummary"];
   sizeStats: PackedArtworkRelease["coverage"]["sizeStats"];
   diff: PackedArtworkRelease["diff"];
+  reusedFromBaseline?: number;
+  decodedFresh?: number;
   diagnostics: InternalPlanDiagnostic[];
   decodeFailures: Array<{ id: string; errorCode: string; error: string }>;
   lockedReleased: Array<{ id: string; bundleFile: string; bflags: number; keyId: number }>;

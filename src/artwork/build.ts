@@ -18,6 +18,7 @@ import { BUNDLE_PREFIX, GROUPS } from "../reading/groups.js";
 import { VfsDirectorySource } from "../reading/source.js";
 import { BuildReader } from "../reading/tables.js";
 import {
+  probeTexAdapterEncoder,
   runTexAdapterBatch,
   type TexAdapterJob,
   type TexAdapterJobResult,
@@ -33,7 +34,13 @@ import { compactArtworkPackage, type CompactArtworkOptions } from "./compact.js"
 import {
   ARTWORK_INITIAL_GROUPS,
   ARTWORK_MATCHED_INDEX_GROUPS,
+  ARTWORK_VARIANTS,
+  artworkTag,
+  canonicalJson,
+  partBucketKey,
   selectedArtworkFingerprint,
+  type ArtworkEncoderMeta,
+  type ArtworkEntry,
   type ArtworkPublishKind,
   type ArtworkReadingPairing,
   type ArtworkVersions,
@@ -47,7 +54,7 @@ import {
   type PackArtworkItem,
   type PackedArtworkRelease,
 } from "./pack.js";
-import { buildArtworkPlan } from "./plan.js";
+import { buildArtworkPlan, collectUnclassifiedCharacterBundles } from "./plan.js";
 import { ARTWORK_BUNDLE_LIMITS, createArtworkBundleUnpacker } from "./unityfs.js";
 
 export {
@@ -62,7 +69,7 @@ export {
 export const ARTWORK_INDEX_GROUPS = ARTWORK_MATCHED_INDEX_GROUPS;
 
 export interface BuildArtworkOptions {
-  /** Installed client `StreamingAssets` root (contains `VFS/`). */
+  /** Installed client `StreamingAssets` root (or staged CDN directory containing `VFS/`). */
   vfsRoot: string;
   /** Output directory (must not exist yet). */
   outDir: string;
@@ -72,6 +79,19 @@ export interface BuildArtworkOptions {
   eligibilityPath?: string;
   /** Optional local baseline release directory for incremental reuse & diffing. */
   baselineDir?: string;
+  /** Optional pre-loaded & verified baseline (overrides `baselineDir`). */
+  baseline?: LoadedLocalBaseline | null;
+  /** Optional pre-opened VFS source (e.g. from CDN staging). */
+  source?: VfsDirectorySource;
+  /** Optional async callback to stage required `.ab` bundles on demand before reading them. */
+  stageBundles?: (bundleFiles: readonly string[]) => Promise<void>;
+  /**
+   * Reuse verified baseline decoded variants when `sourceAssetMd5` and `encoder`
+   * match (skips downloading/decoding unchanged `.ab` bundles). Default `true`.
+   */
+  reuseDecodedFromBaseline?: boolean;
+  /** Optional pre-probed encoder metadata for the active controlled tex-adapter. */
+  currentEncoder?: ArtworkEncoderMeta;
   /** Optional paired `efdp-reading/v1` snapshot SHA-256 to record in `readingPairing`. */
   readingSnapshot?: string | null;
   /** Path to `EF_BUNDLE_FILE` (defaults to env). */
@@ -79,7 +99,7 @@ export interface BuildArtworkOptions {
   /** VFS key bytes (defaults to `EFDP_VFS_KEY` env). */
   vfsKey?: Uint8Array;
   adapter?: TexAdapterOptions;
-  /** Optional path to write the private internal build report (mode 0600). */
+  /** Optional path to write the build report (mode 0600). */
   reportPath?: string;
   approvedRemovedIds?: ReadonlySet<string>;
 }
@@ -108,9 +128,15 @@ export async function buildArtworkPackage(
   const bundleParams = parseBundleParams(readFileSync(bundleFile, "utf8"));
   const unpackBundle = createArtworkBundleUnpacker(bundleParams);
   const eligibility = loadEligibilityConfig(options.eligibilityPath ?? DEFAULT_ELIGIBILITY_PATH);
-  const baseline = options.baselineDir ? loadLocalBaseline(options.baselineDir) : null;
+  const baseline =
+    options.baseline !== undefined
+      ? options.baseline
+      : options.baselineDir
+        ? loadLocalBaseline(options.baselineDir)
+        : null;
+  const candidateTag = artworkTag(options.versions.res, revision);
 
-  const source = new VfsDirectorySource(options.vfsRoot, vfsKey);
+  const source = options.source ?? new VfsDirectorySource(options.vfsRoot, vfsKey);
   const dummyPayload = () => {
     throw new Error("artwork build uses unpackBundle, not reading payload reader");
   };
@@ -123,6 +149,18 @@ export async function buildArtworkPackage(
   const snsDialogTable = reader.cached("SNSDialogTable");
   const richContentTable = reader.cached("RichContentTable");
   const assetIndex = loadArtworkAssetIndex(source);
+
+  // Stage any unclassified character bundles so `isBundleLocked` can distinguish `preload` vs `unknown`.
+  if (options.stageBundles) {
+    const probeBundles = collectUnclassifiedCharacterBundles({
+      characterTable,
+      assetIndex,
+      eligibility,
+    });
+    if (probeBundles.length > 0) {
+      await options.stageBundles(probeBundles);
+    }
+  }
 
   const bundleCache = new Map<
     string,
@@ -141,7 +179,7 @@ export async function buildArtworkPackage(
     const ensureUnpacked = (bundlePath: string) => {
       const cached = bundleCache.get(bundlePath);
       if (cached) return cached;
-      const group = bundlePath.startsWith("main/") ? GROUPS.mainBundles : GROUPS.initialBundles;
+      const group = /^main\//i.test(bundlePath) ? GROUPS.mainBundles : GROUPS.initialBundles;
       const entry = source.entry(group, BUNDLE_PREFIX + bundlePath);
       if (!entry) throw new Error(`bundle missing from VFS catalog: ${bundlePath}`);
       if (entry.length > ARTWORK_BUNDLE_LIMITS.maxBundleBytes) {
@@ -175,11 +213,119 @@ export async function buildArtworkPackage(
       isBundleLocked: (bundlePath) => ensureUnpacked(bundlePath).status === "locked_encrypted",
     });
 
+    // Determine whether unchanged `.ab` artworks can reuse verified decoded variants from baseline.
+    let probedEncoder: ArtworkEncoderMeta | null = options.currentEncoder ?? null;
+    let canReuseDecoded =
+      options.reuseDecodedFromBaseline !== false &&
+      publishKind !== "compaction" &&
+      baseline !== null;
+    if (canReuseDecoded && baseline) {
+      if (!probedEncoder) {
+        probedEncoder = await probeTexAdapterEncoder(options.adapter);
+      }
+      if (canonicalJson(probedEncoder) !== canonicalJson(baseline.manifest.encoder)) {
+        canReuseDecoded = false;
+      }
+    }
+
+    const baselineArtById = new Map<string, ArtworkEntry>();
+    const baselinePartTagByBucket = new Map<string, string>();
+    if (canReuseDecoded && baseline) {
+      for (const a of baseline.index.artworks) baselineArtById.set(a.id, a);
+      for (const p of baseline.manifest.parts) {
+        baselinePartTagByBucket.set(partBucketKey(p.group, p.variant, p.sha256), p.releaseTag);
+      }
+    }
+
+    const packItems: PackArtworkItem[] = [];
+    let charDecoded = 0;
+    let reusedFromBaseline = 0;
+    const toDecode: Array<(typeof plan.artworks)[number]> = [];
+
+    for (const art of plan.artworks) {
+      const group = /^main\//i.test(art.bundleFile) ? GROUPS.mainBundles : GROUPS.initialBundles;
+      const entryName = BUNDLE_PREFIX + art.bundleFile;
+      const entry = source.entry(group, entryName);
+      const baseArt = canReuseDecoded ? baselineArtById.get(art.id) : undefined;
+      const variantsReusable =
+        baseArt !== undefined &&
+        ARTWORK_VARIANTS.every((v) => {
+          const partTag = baselinePartTagByBucket.get(
+            partBucketKey(baseArt.group, v, baseArt.variants[v].partSha256),
+          );
+          return partTag !== undefined && partTag !== candidateTag;
+        });
+
+      if (
+        entry &&
+        baseArt &&
+        variantsReusable &&
+        baseArt.group === art.group &&
+        baseArt.source.assetPath.toLowerCase() === art.assetPath.toLowerCase() &&
+        baseArt.source.sourceAssetMd5 === entry.dataMd5
+      ) {
+        source.recordSelected(group, entry.name);
+        if (art.group === "character") charDecoded++;
+        reusedFromBaseline++;
+        packItems.push({
+          id: art.id,
+          group: art.group,
+          kind: art.kind,
+          title: art.title,
+          subject: art.subject,
+          variantHint: art.variantHint,
+          sequence: art.sequence,
+          references: art.references,
+          source: {
+            assetPath: art.assetPath,
+            sourceAssetMd5: entry.dataMd5,
+            width: baseArt.source.width,
+            height: baseArt.source.height,
+            hasAlpha: baseArt.source.hasAlpha,
+            textureFormat: baseArt.source.textureFormat,
+          },
+          variants: {
+            preview: {
+              mime: baseArt.variants.preview.mime,
+              width: baseArt.variants.preview.width,
+              height: baseArt.variants.preview.height,
+              bytes: baseArt.variants.preview.bytes,
+              sha256: baseArt.variants.preview.sha256,
+              hasAlpha: baseArt.variants.preview.hasAlpha,
+            },
+            large: {
+              mime: baseArt.variants.large.mime,
+              width: baseArt.variants.large.width,
+              height: baseArt.variants.large.height,
+              bytes: baseArt.variants.large.bytes,
+              sha256: baseArt.variants.large.sha256,
+              hasAlpha: baseArt.variants.large.hasAlpha,
+            },
+            original: {
+              mime: baseArt.variants.original.mime,
+              width: baseArt.variants.original.width,
+              height: baseArt.variants.original.height,
+              bytes: baseArt.variants.original.bytes,
+              sha256: baseArt.variants.original.sha256,
+              hasAlpha: baseArt.variants.original.hasAlpha,
+            },
+          },
+        });
+      } else {
+        toDecode.push(art);
+      }
+    }
+
+    if (options.stageBundles && toDecode.length > 0) {
+      const uniqueBundles = [...new Set(toDecode.map((a) => a.bundleFile))];
+      await options.stageBundles(uniqueBundles);
+    }
+
     const lockedReleased: BuildArtworkReport["lockedReleased"] = [];
     const jobs: TexAdapterJob[] = [];
     const plannedById = new Map<string, { plan: (typeof plan.artworks)[number]; md5: string }>();
 
-    for (const art of plan.artworks) {
+    for (const art of toDecode) {
       const unpacked = ensureUnpacked(art.bundleFile);
       if (unpacked.status === "locked_encrypted") {
         lockedReleased.push({
@@ -198,7 +344,13 @@ export async function buildArtworkPackage(
       plannedById.set(art.id, { plan: art, md5: unpacked.sourceAssetMd5 });
     }
 
-    const adapterOut = await runTexAdapterBatch(jobs, encodedDir, options.adapter);
+    const adapterOut =
+      jobs.length > 0
+        ? await runTexAdapterBatch(jobs, encodedDir, options.adapter)
+        : {
+            encoder: probedEncoder ?? (await probeTexAdapterEncoder(options.adapter)),
+            results: [] as TexAdapterJobResult[],
+          };
     if (!adapterOut.encoder) {
       const sample = adapterOut.results
         .filter((r): r is Extract<TexAdapterJobResult, { ok: false }> => !r.ok)
@@ -210,8 +362,7 @@ export async function buildArtworkPackage(
       );
     }
     const decodeFailures: BuildArtworkReport["decodeFailures"] = [];
-    const packItems: PackArtworkItem[] = [];
-    let charDecoded = 0;
+    let decodedFresh = 0;
 
     for (const res of adapterOut.results) {
       if (!res.ok) {
@@ -220,6 +371,7 @@ export async function buildArtworkPackage(
       }
       const meta = plannedById.get(res.id)!;
       if (meta.plan.group === "character") charDecoded++;
+      decodedFresh++;
       packItems.push({
         id: meta.plan.id,
         group: meta.plan.group,
@@ -306,6 +458,8 @@ export async function buildArtworkPackage(
       skippedSummary: packed.coverage.skippedSummary,
       sizeStats: packed.coverage.sizeStats,
       diff: packed.diff,
+      reusedFromBaseline,
+      decodedFresh,
       diagnostics: plan.diagnostics,
       decodeFailures,
       lockedReleased,

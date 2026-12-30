@@ -8,20 +8,24 @@ on:
       - "docs/artwork-contract.md"
       - "src/artwork/**"
       - "src/reading/formats/bundle.ts"
+      - "src/reading/source.ts"
       - "tests/artwork/**"
       - "tests/fixtures/artwork/**"
       - "tools/tex-adapter/**"
       - ".github/workflows/artwork-ci.yml"
+      - ".github/workflows/artwork-pipeline.yml"
   pull_request:
     paths:
       - "config/artwork-eligibility.json"
       - "docs/artwork-contract.md"
       - "src/artwork/**"
       - "src/reading/formats/bundle.ts"
+      - "src/reading/source.ts"
       - "tests/artwork/**"
       - "tests/fixtures/artwork/**"
       - "tools/tex-adapter/**"
       - ".github/workflows/artwork-ci.yml"
+      - ".github/workflows/artwork-pipeline.yml"
 
 permissions:
   contents: read
