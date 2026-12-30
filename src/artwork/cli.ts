@@ -3,14 +3,33 @@
  */
 import { DEFAULT_REPO } from "../config.js";
 import { parseArguments, requireOption, type Arguments } from "../reading/config.js";
-import { EXIT_ERROR, EXIT_OK } from "../reading/exit.js";
+import { EXIT_DRIFT, EXIT_ERROR, EXIT_OK, EXIT_UPDATE } from "../reading/exit.js";
 import { buildArtworkPackage, compactArtworkPackage } from "./build.js";
+import { writePrivateJsonReport } from "./buildCommon.js";
+import { checkArtwork } from "./check.js";
 import type { ArtworkVersions } from "./contract.js";
 import { publishArtworkRelease, verifyLocalArtworkDir } from "./publish.js";
+import { runArtworkPipeline } from "./run.js";
 
 const USAGE = `Usage: efdp artwork <command> [options]
 
 Commands:
+  check    Check upstream CDN catalogs/rules/eligibility/encoder against newest artwork-* Release
+             [--repo <owner/name>]          release repository (default ${DEFAULT_REPO})
+             [--eligibility <file>]         override config/artwork-eligibility.json
+             [--report <file>]              optional path to write check JSON
+             Exit codes: 0 up_to_date, 10 update_available, 2 drift, 1 error.
+  run      Check upstream and incrementally build a CDN artwork candidate when needed
+             --out <dir>                    new output directory (must not exist when building)
+             [--repo <owner/name>]          release repository (default ${DEFAULT_REPO})
+             [--stage <dir>]                staging directory (default <out>.stage)
+             [--keep-stage]                 keep staged VFS slices after run
+             [--revision <N>]               higher revision for confirmed same-version content_revision
+             [--eligibility <file>]         override config/artwork-eligibility.json
+             [--report <file>]              optional path to write run.json summary
+             [--build-report <file>]        path to write bound build-report.json (default <out>.build-report.json)
+             [--approve-removed <ids>]      comma-separated or repeatable approved removed artwork IDs
+             [--no-reuse-decode]            disable skipping decode of unchanged baseline .ab bundles
   build    Build an artwork package offline from a read-only StreamingAssets VFS root
              --out <dir>                    new output directory (must not exist)
              --vfs-root <dir>               StreamingAssets root (default EF_ROOT)
@@ -24,8 +43,9 @@ Commands:
              --baseline-dir <dir>           optional local baseline for part reuse & diff
              --reading-snapshot <sha256>    optional paired reading snapshot SHA-256
              --eligibility <file>           override config/artwork-eligibility.json
-             --report <file>                write private internal build report (0600)
+             --report <file>                write bound build report (0600)
              [--approve-removed <ids>]      comma-separated or repeatable approved removed artwork IDs
+             [--no-reuse-decode]            force decoding all artworks even if baseline matches
   verify   Verify manifest, index.gz, coverage, cross-file invariants, and new part ZIPs
              --dir <dir>                    artwork package directory to verify
   compact  Pure compaction from a baseline into fresh STORE ZIPs (same generation)
@@ -33,7 +53,7 @@ Commands:
              --parts-dirs <d1,d2>           comma-separated dirs to locate reused historical parts
              --out <dir>                    new output directory
              --revision <N>                 higher revision number (> baseline)
-             [--report <file>]              write private internal build report (0600)
+             [--report <file>]              write bound build report (0600)
   publish  Publish a verified artwork package (dry-run unless --execute)
              --dir <dir>                    artwork package directory
              [--execute]                    perform 3-stage release (draft -> prerelease -> regular)
@@ -45,7 +65,7 @@ Commands:
              [--register-baseline]          required for the initial r1 release
              [--repo <owner/name>]          release repository (default ${DEFAULT_REPO})
 
-Exit codes: 0 ok, 2 review-required gate halt, 1 error.`;
+Exit codes: 0 ok, 2 review-required gate halt / drift, 10 update_available (check), 1 error.`;
 
 const ARTWORK_VALUE_OPTIONS = new Set([
   "out",
@@ -61,10 +81,11 @@ const ARTWORK_VALUE_OPTIONS = new Set([
   "reading-snapshot",
   "eligibility",
   "report",
+  "build-report",
+  "stage",
   "dir",
   "parts-dirs",
   "repo",
-  "build-report",
   "acceptance",
 ]);
 
@@ -159,6 +180,43 @@ export async function runArtworkCli(argv: readonly string[]): Promise<number> {
 
   try {
     switch (cmd) {
+      case "check": {
+        const repo = args.options.repo ?? process.env.EFDP_REPO ?? DEFAULT_REPO;
+        const { report } = await checkArtwork({
+          repo,
+          eligibilityPath: args.options.eligibility,
+        });
+        if (args.options.report) {
+          writePrivateJsonReport(args.options.report, report);
+        }
+        process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+        if (report.status === "update_available") return EXIT_UPDATE;
+        return report.status === "drift" ? EXIT_DRIFT : EXIT_OK;
+      }
+
+      case "run": {
+        const outDir = requireOption(args, "out");
+        const repo = args.options.repo ?? process.env.EFDP_REPO ?? DEFAULT_REPO;
+        const revision =
+          args.options.revision !== undefined
+            ? parsePositiveInt(args.options.revision, "revision")
+            : undefined;
+        const runReport = await runArtworkPipeline({
+          outDir,
+          repo,
+          stageDir: args.options.stage,
+          keepStage: args.flags.has("keep-stage"),
+          revision,
+          eligibilityPath: args.options.eligibility,
+          reportPath: args.options.report,
+          buildReportPath: args.options["build-report"],
+          approvedRemovedIds: approvedRemoved.length > 0 ? new Set(approvedRemoved) : undefined,
+          noReuseDecode: args.flags.has("no-reuse-decode"),
+        });
+        process.stdout.write(`${JSON.stringify(runReport, null, 2)}\n`);
+        return runReport.exitCode;
+      }
+
       case "build": {
         const outDir = requireOption(args, "out");
         const vfsRoot = args.options["vfs-root"] ?? process.env.EF_ROOT;
@@ -176,6 +234,7 @@ export async function runArtworkCli(argv: readonly string[]): Promise<number> {
           eligibilityPath: args.options.eligibility,
           reportPath,
           approvedRemovedIds: approvedRemoved.length > 0 ? new Set(approvedRemoved) : undefined,
+          reuseDecodedFromBaseline: !args.flags.has("no-reuse-decode"),
         });
         // B7: Emit ONLY an aggregate public summary to stdout (never private diagnostics).
         const publicSummary = {

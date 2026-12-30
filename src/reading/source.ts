@@ -110,6 +110,19 @@ export class VfsDirectorySource {
     return bytes;
   }
 
+  /** Record a catalog entry as selected without reading its chunk payload (e.g. verified incremental reuse). */
+  recordSelected(group: string, name: string): VfsFileEntry {
+    const entry = this.entry(group, name);
+    if (!entry) throw new Error(`logical file is not in the catalog: ${group}/${name}`);
+    this.selected.set(`${group}/${name}`, {
+      group,
+      name,
+      md5: entry.dataMd5,
+      length: entry.length,
+    });
+    return entry;
+  }
+
   /** Every logical file read so far, each once. */
   selection(): SelectedEntry[] {
     return [...this.selected.values()];

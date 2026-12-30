@@ -4,6 +4,7 @@
  */
 import {
   artworkTag,
+  canonicalJson,
   compareArtworkResVersion,
   parseArtworkTag,
   rankArtworkResVersion,
@@ -104,12 +105,13 @@ export function judgeArtworkPublication(
 
   if (
     manifest.buildFingerprint === newest.manifest.buildFingerprint &&
-    manifest.generation === newest.manifest.generation
+    manifest.generation === newest.manifest.generation &&
+    canonicalJson(manifest.inputs.indexes) === canonicalJson(newest.manifest.inputs.indexes)
   ) {
     return {
       ok: false,
       shortCircuit: true,
-      reason: `no-op: identical buildFingerprint and generation already published as ${newest.tag}`,
+      reason: `no-op: identical buildFingerprint, generation, and VFS indexes already published as ${newest.tag}`,
     };
   }
 
